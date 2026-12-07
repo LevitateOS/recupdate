@@ -3,11 +3,84 @@
 use anyhow::{ensure, Context, Result};
 use serde::Deserialize;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 pub const DEFAULT_KEYS_DIR: &str = "/usr/share/levitate/release-keys";
 pub const DEFAULT_RELEASE_FILE: &str = "/usr/lib/levitate/release.json";
+pub const DEFAULT_CONFIG_FILE: &str = "/etc/recupdate.conf";
 pub const CHANNEL_FILE_LIMIT: u64 = 64 * 1024;
+
+/// The settings file, `/etc/recupdate.conf` (or `RECUPDATE_CONFIG`, for tests).
+pub fn config_path() -> PathBuf {
+    crate::util::env_path("RECUPDATE_CONFIG", DEFAULT_CONFIG_FILE)
+}
+
+/// Whether the automatic check runs: `check = on` or `check = off` in the settings file.
+/// No file, and a file with no `check` line, is on. Any other line is a fault of this
+/// machine and is named with its line number, so a typo cannot silently do nothing.
+///
+/// `tolerant` makes a file that cannot be read count as on. `check` runs unprivileged and
+/// the switch only gates `notice`; a root-only file must not make every check, and every app
+/// that runs one, fail. `notice` runs as root and reports the fault (`tolerant` false).
+pub fn automatic_check(tolerant: bool) -> Result<bool> {
+    let path = config_path();
+    let text = match fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(true),
+        Err(_) if tolerant => return Ok(true),
+        Err(e) => {
+            return Err(e).with_context(|| format!("cannot read {}", path.display()));
+        }
+    };
+    let mut automatic = true;
+    let mut check_seen = false;
+    for (number, line) in text.lines().enumerate() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let (key, value) = line.split_once('=').with_context(|| {
+            format!(
+                "{}:{}: \"{line}\" is not a setting; the file takes one line, check = on or \
+check = off",
+                path.display(),
+                number + 1
+            )
+        })?;
+        let value = value.trim();
+        match (key.trim(), value) {
+            ("check", "on" | "off") => {
+                if check_seen {
+                    return Err(anyhow::anyhow!(
+                        "{}:{}: a second check line; the file takes one line, check = on or \
+check = off (comments are whole lines, starting with #)",
+                        path.display(),
+                        number + 1
+                    ));
+                }
+                check_seen = true;
+                automatic = value == "on";
+            }
+            ("check", _) => {
+                return Err(anyhow::anyhow!(
+                    "{}:{}: check = {value} is neither on nor off; write check = on, \
+check = off, or remove the line",
+                    path.display(),
+                    number + 1
+                ));
+            }
+            (key, _) => {
+                return Err(anyhow::anyhow!(
+                    "{}:{}: \"{key}\" is not a setting this recupdate knows; the file takes \
+one line, check = on or check = off",
+                    path.display(),
+                    number + 1
+                ));
+            }
+        }
+    }
+    Ok(automatic)
+}
 
 #[derive(Deserialize, Clone)]
 pub struct Archive {

@@ -11,12 +11,14 @@ window and decides nothing: recab, the mutable updater and the apps call it. Des
 | `recupdate check [--json]` | anyone | Fetch the channel file, verify it, say whether a newer release exists, and whether an apply was interrupted. Exit 0 whether or not one exists; non-zero with the reason on stderr when the check failed. |
 | `recupdate fetch [--json]` | root | Download the release's `base`, `boot` and `recipes` archives into the cache folder and verify each SHA-256. Interrupted downloads resume. |
 | `recupdate fetch-parts [--json] [--categories a,b] [--from DIR] [--list]` | root | Download the category parts of the release this medium was built from, verify them and unpack them into Recipe's package cache (below). |
-| `recupdate notice` | root | Run the check and write `available.json`. Run daily by a timer. A failed check keeps the previous file. |
+| `recupdate notice` | root | Run the check and write `available.json`. Run daily by a timer. A failed check keeps the previous file. `check = off` in `/etc/recupdate.conf` stops it before it touches the network (below). |
 | `recupdate notify-user` | each user | Read `available.json`; send one desktop notification per new serial (`notify-send`, else `gdbus call`), and one per new channel error or stale reason. Its line names the Recab app on an A/B system and the Updater otherwise, decided by the A/B facts (the kernel option, recab's installation record, the root marker), never by whether `/usr/bin/recab` exists: every base carries recab. It also sends one notification per entry of the after-update check of a release the user has not seen. A notification that cannot be sent is logged to stderr and the others still go out. |
 | `recupdate after-update` | root, at boot | Once per installed release: run `recipe --system check-libraries --json` and write `after-update.json` (below). Does nothing when `checked-serial` already names the installed serial. Never fails: a check that could not run is written into the file and tried again at the next boot. |
 | `recupdate apply [--json]` | root | Install the channel's release on a mutable installation (below). Refuses an A/B installation and names `recab update`. |
 
-`check --json` prints `{"schema":1,"os":…,"installed":{"version","serial"},"available":null | {…},"interrupted":null | {"version","serial"},"checked_at":…,"channel":{"issued","expires","signer","stale":null | {"reason","since","message"}},"revocations":"checked" | "unchecked","revocation_list":{"date","notes":[…]}}`.
+`check --json` prints `{"schema":1,"os":…,"installed":{"version","serial"},"available":null | {…},"interrupted":null | {"version","serial"},"automatic":true | false,"checked_at":…,"channel":{"issued","expires","signer","stale":null | {"reason","since","message"}},"revocations":"checked" | "unchecked","revocation_list":{"date","notes":[…]}}`.
+`automatic` is false while `/etc/recupdate.conf` says `check = off`; `check` still asks
+whenever it is run.
 `notice` writes the same report to `available.json`; when the channel is refused (bad
 signature, withdrawn key, wrong `os` or serial) it writes `"channel":{"error":"<one line>"}`
 instead, and when the network or the server fails it keeps the previous file and adds
@@ -25,6 +27,30 @@ instead, and when the network or the server fails it keeps the previous file and
 the system and did not finish, so the updater offers "Finish the update" (which runs
 `recupdate apply`). An unreadable record shows as `{"version":"","serial":0}`; `apply` then
 says what is wrong with it.
+
+## The daily check switch
+
+`/etc/recupdate.conf` is a root-owned file of mode 0644 (world-readable) holding one line,
+`check = on` or `check = off` (the default is `on`). It is world-readable so that `recupdate
+check`, which runs unprivileged as the apps do, can report the switch accurately; a file only
+root could read is treated as `on` instead (next paragraph). `recupdate notice` reads it first.
+With `check = off` it prints
+`recupdate: automatic checks are off (/etc/recupdate.conf: check = off)` on stderr, touches no
+network and exits 0, so the timer or periodic job is not failed. When `available.json`
+exists, its report is kept with `"automatic": false`, so the apps say "Automatic checks are off",
+and the release the last check found is marked as found before the switch. A file that exists but
+cannot be read as a report is left as it is, and the line on stderr names it and the fix.
+
+`recupdate check` ignores the switch: asking by hand is the override, and its report also says
+`"automatic": false`. A settings file it cannot read counts as `on` (a root-only file must not
+make every check fail); `notice`, as root, still stops with the fault. Lines that are blank or
+start with `#` are ignored, and a missing file is fine; a second `check` line, any other line,
+and text after a value (comments are whole lines only) are faults of this machine and stop the
+command with the file and line number.
+`RECUPDATE_CONFIG` names another file (tests). A release update leaves
+`/etc/recupdate.conf` alone, because it is not a base file, and `recab copy` carries it, so it
+lasts on both installation kinds. The 1.0 `recupdate` does not know the file; on those systems
+the commands on the privacy page apply until the next release.
 
 ## Verification
 
@@ -138,6 +164,14 @@ lines of the downloads and of Recipe are passed through):
      entry's file and the files it loads are never written or removed.
 5. Remove the intent record; `done` with `restart_needed: true`.
 
+Before it writes the update record, `apply` looks up `recipe` on `PATH` and runs the absolute
+path it finds; step 3 names that path. A run whose remaining step is the boot (a resume after
+Recipe finished) does not need `recipe`, unless its fetched files are gone or its cached
+`release.json` is damaged or names another serial; then it falls back to step 3 and needs it
+again. A missing `recipe` fails with nothing changed on the system; a fallback may already have
+downloaded into the cache.
+There is no program override: a test that wants another copy puts a folder first on `PATH`.
+
 Before step 2, `apply` checks everything the boot step needs: the ESP mounted read-write at
 `/boot`, efivarfs mounted read-write (the installer set `LoaderEntryDefault`, which wins over
 `loader.conf`), and the booted entry found with the running kernel's `root=`. Any of these
@@ -168,6 +202,7 @@ from step 3.
 | Channel | `https://raw.githubusercontent.com/LevitateOS/releases/main/channels/<os>/stable.json` (+ `.sig`) |
 | Fetched release | `/var/cache/recupdate/<serial>/` (other serial folders are removed after a fetch, except the one an interrupted apply names) |
 | Last check | `/var/lib/recupdate/available.json` |
+| Daily check switch | `/etc/recupdate.conf` (optional; `check = on` or `check = off`; mode 0644) |
 | Interrupted apply | `/var/lib/recupdate/applying.json` |
 | Apply lock | `/run/lock/recupdate-apply.lock` |
 | After-update check | `/var/lib/recupdate/after-update.json` (`{"schema":1,"serial","version","checked_at","entries":[{"package","libraries","files","way_forward"}],"error":null \| "the library check could not run: …"}`) and `/var/lib/recupdate/checked-serial` |
@@ -176,7 +211,7 @@ from step 3.
 Overrides (tests): `RECUPDATE_CHANNEL_URL` (the full address of the channel file; `.sig` is
 appended), `RECUPDATE_KEYS_DIR`, `RECUPDATE_RELEASE_FILE`, `RECUPDATE_CACHE_DIR`,
 `RECUPDATE_STATE_DIR` (the folder of `available.json` and `applying.json`),
-`RECUPDATE_RECIPE_BIN` (the program `apply` runs instead of `recipe` on `PATH`),
+`RECUPDATE_CONFIG` (the settings file instead of `/etc/recupdate.conf`),
 `RECUPDATE_REVOCATION_URL` (the address of `revoked.json`; `.sig` is appended); the
 `fetch-parts` overrides are listed in its section. The ESP,
 efivarfs, `/proc/cmdline` and the A/B facts have no override: `apply` reads the running
@@ -203,10 +238,18 @@ has, with the way forward Recipe gives. It warns only; it never undoes the updat
 
 ## Not done
 
-- Never run on a real or stand-in system: only type-checked (`cargo clippy`). `fetch-parts`
-  was run once with `--from` against a hand-made signed stand-in release (list, unpack,
-  skip of an unpacked part, a `..` archive, a bad signature); its network path and `apply`
-  have not run.
+- `recupdate apply` ran once, by hand, on LevitateOS: the 1.0 to 1.1 update through a local
+  signed channel on 2026-11-17/18 (`docs/release-readiness.md:22`). The `update` scenario
+  (`ScenarioId::Update`, `testing/install-tests/src/scenarios/update.rs`) repeats it:
+  `recupdate apply --json` on mutable, `recab update --json` on A/B. It has not run yet, on
+  either OS or install mode. `fetch-parts` was run once with `--from` against a hand-made
+  signed stand-in release (list, unpack, skip of an unpacked part, a `..` archive, a bad
+  signature); its network path runs in the install scenario, which serves the release's parts
+  from a local signed channel to recsetup's `recupdate fetch-parts`.
 - The previous kernel entry is a working fallback only if that kernel's modules
-  (`/usr/lib/modules/<old release>`) are still on `/` after Recipe replaced `base`. Nothing
-  keeps them yet: Recipe's `apply-release` (or the base's layout) has to.
+  (`/usr/lib/modules/<old release>`) are still on `/` after Recipe replaced `base`. Recipe
+  keeps them. `apply-release` plans the base with the running kernel's release, and the old
+  base's files under `usr/lib/modules/<release>/` that the new base does not carry move to
+  the reserved `previous-kernel` package and stay (`tools/recipe/src/system.rs`,
+  `PREVIOUS_KERNEL_PACKAGE`). Only one kernel's modules are kept: the next apply gives them
+  back to the base, which removes them unless they are the running kernel's again.

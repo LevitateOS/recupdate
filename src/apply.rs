@@ -13,7 +13,9 @@
 //! Run again after an interruption, `apply` reads the intent record and resumes: step 3 again
 //! when it had not finished (Recipe resumes its own part), else step 4.
 //!
-//! Recipe is found on `PATH`; `RECUPDATE_RECIPE_BIN` names another program (a stand-in).
+//! Recipe is found on `PATH` before the update record is written, and step 3 names the path it
+//! found. A resume whose remaining step is the boot does not need it. There is no program
+//! override: a test that wants another copy puts a folder first on `PATH`.
 
 use anyhow::{anyhow, Context, Result};
 use serde::{Deserialize, Serialize};
@@ -199,6 +201,19 @@ fn fetch(report: Report, channel: &crate::release::Verified) -> Result<PathBuf> 
     crate::fetch::into_cache(channel, &fetch_report)
 }
 
+/// The `recipe` that applies a release, by the path found on `PATH`.
+fn recipe_path() -> Result<PathBuf> {
+    crate::util::which("recipe").ok_or_else(|| {
+        anyhow!(
+            "recupdate apply needs 'recipe' on PATH (searched: {}). It is part of the base \
+system; nothing was changed. Run it from a root shell whose PATH includes /usr/bin.",
+            std::env::var_os("PATH")
+                .map(|path| path.to_string_lossy().into_owned())
+                .unwrap_or_default()
+        )
+    })
+}
+
 fn apply(report: Report) -> Result<()> {
     // SAFETY: geteuid has no preconditions.
     anyhow::ensure!(
@@ -214,6 +229,14 @@ fn apply(report: Report) -> Result<()> {
 
     let unchanged = |error: anyhow::Error| anyhow!("{error:#}; nothing on this system changed");
     let intent = read_intent()?;
+    // Recipe applies the release (step 3). A resume whose remaining step is the boot must
+    // finish without it; every other run looks it up before the first change, so a missing
+    // program fails on a system that has not changed. A boot-only resume that has to fall back
+    // to the channel needs it again below.
+    let mut recipe = match &intent {
+        Some(intent) if intent.step == Step::Boot => None,
+        _ => Some(recipe_path()?),
+    };
     let (manifest, folder, step): (Manifest, PathBuf, Step) = match intent {
         Some(intent) => {
             report.step(
@@ -283,6 +306,11 @@ fn apply(report: Report) -> Result<()> {
         }
     };
 
+    // A boot-only resume whose files were gone moved back to step 3: it needs Recipe now.
+    if step == Step::ApplyRelease && recipe.is_none() {
+        recipe = Some(recipe_path()?);
+    }
+
     report.step(2, "Recording the update before changing anything");
     let mut intent = Intent {
         schema: 1,
@@ -299,12 +327,12 @@ fn apply(report: Report) -> Result<()> {
             intent_path().display()
         )
     };
-    if step == Step::ApplyRelease {
-        report.step(3, "Applying the release to this system");
-        let program = std::env::var_os("RECUPDATE_RECIPE_BIN")
-            .filter(|v| !v.is_empty())
-            .unwrap_or_else(|| "recipe".into());
-        let mut command = Command::new(program);
+    if let Some(recipe) = &recipe {
+        report.step(
+            3,
+            &format!("Applying the release to this system ({})", recipe.display()),
+        );
+        let mut command = Command::new(recipe);
         command.args(["--system", "apply-release"]).arg(&folder);
         run_child(report, command).map_err(recorded)?;
         intent.step = Step::Boot;

@@ -14,15 +14,20 @@ pub fn state_dir() -> PathBuf {
 pub fn report() -> Result<Value> {
     let os = crate::release::os_release()?;
     let installed = crate::release::installed()?;
+    // `check` runs unprivileged: an unreadable settings file counts as on (it only gates
+    // `notice`, which runs as root and reports the fault).
+    let automatic = crate::release::automatic_check(true)?;
     let channel = crate::release::load_channel(crate::trust::Need::BestEffort)?;
-    Ok(build_report(&os, &installed, &channel))
+    Ok(build_report(&os, &installed, &channel, automatic))
 }
 
-/// The report of section 10 from the three things a check reads.
+/// The report of section 10 from the three things a check reads, and whether the automatic
+/// check is on.
 fn build_report(
     os: &crate::release::OsRelease,
     installed: &crate::release::Installed,
     channel: &crate::release::Verified,
+    automatic: bool,
 ) -> Value {
     let m = &channel.manifest;
     let available = if m.serial > installed.serial {
@@ -49,6 +54,7 @@ fn build_report(
         "installed": { "version": installed.version, "serial": installed.serial },
         "available": available,
         "interrupted": interrupted,
+        "automatic": automatic,
         "checked_at": crate::util::now_rfc3339(),
         "channel": channel.freshness.as_ref().map(|f| f.to_json()),
         "revocations": channel.revocations,
@@ -62,6 +68,7 @@ fn rejected_report(
     os: &crate::release::OsRelease,
     installed: &crate::release::Installed,
     error: &anyhow::Error,
+    automatic: bool,
 ) -> Value {
     let line = format!("{error:#}").replace('\n', " ");
     json!({
@@ -70,6 +77,7 @@ fn rejected_report(
         "installed": { "version": installed.version, "serial": installed.serial },
         "available": null,
         "interrupted": null,
+        "automatic": automatic,
         "checked_at": crate::util::now_rfc3339(),
         "channel": { "error": line },
         "revocations": "unchecked",
@@ -86,6 +94,12 @@ pub fn check(json: bool) -> Result<()> {
     if json {
         println!("{}", serde_json::to_string(&report)?);
     } else {
+        if report["automatic"] == false {
+            println!(
+                "Automatic checks are off ({}: check = off); this check was asked for.",
+                crate::release::config_path().display()
+            );
+        }
         if let Some(message) = stale_message(&report) {
             println!("{message}");
         }
@@ -126,17 +140,51 @@ pub fn check(json: bool) -> Result<()> {
 
 /// Run the check and write `available.json`; the background job of the daily timer.
 ///
+/// `check = off` in `/etc/recupdate.conf` (`RECUPDATE_CONFIG` names another file) ends it
+/// before any network access: one line on stderr, exit 0, and the last report is kept with
+/// `"automatic": false`. A report that cannot be read is left as it is, and a line on stderr
+/// names the file and the fix.
+///
 /// A check that could not be made is a normal outcome for a background job: the machine is
 /// offline, the channel does not exist yet (404), the system has no release record or no
-/// release key. It prints one line to stderr, keeps the old `available.json` (recording the
-/// time of the attempt in its `attempted_at`) and exits 0, so the timer's unit does not count
-/// as failed. A channel that downloads and is refused (signature, withdrawn key, schema, OS,
+/// release key. It prints one line to stderr, keeps the old `available.json` (setting its
+/// `automatic` again and recording the time of the attempt in its `attempted_at`) and exits 0,
+/// so the timer's unit does not count as failed. A channel that downloads and is refused (signature, withdrawn key, schema, OS,
 /// serial) is not that: `available.json` then carries `"channel": {"error": "<one line>"}`,
 /// which `notify-user` turns into a notification, and the job still exits 0. A fault of this
 /// machine exits 1: unreadable `/etc/os-release`, a release record that exists but is
 /// damaged, a damaged release key file, a state folder that cannot be written.
 pub fn notice() -> Result<()> {
     use crate::release::{self, KeyFileFault};
+    let automatic = release::automatic_check(false)?;
+    let path = state_dir().join("available.json");
+    if !automatic {
+        // No network at all: the switch is read before anything else. The last report stays
+        // for what it still says, but it no longer describes a check that will run again.
+        eprintln!(
+            "recupdate: automatic checks are off ({}: check = off)",
+            release::config_path().display()
+        );
+        if let Some(mut old) = std::fs::read(&path)
+            .ok()
+            .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+            .filter(Value::is_object)
+        {
+            old["automatic"] = json!(false);
+            let mut text = serde_json::to_string(&old)?;
+            text.push('\n');
+            crate::util::write_atomic(&path, text.as_bytes(), 0o644)?;
+        } else if path.exists() {
+            // A damaged or unfinished file stays as it is (nothing here can say what it was),
+            // but it is said: silence would leave the apps reading it for ever.
+            eprintln!(
+                "recupdate: {} is left as it is: it cannot be read as a report; remove it (`rm {}`); while `check = off` nothing writes a new report (the apps say nothing has checked); remove the `check = off` line and run `recupdate notice` to write one",
+                path.display(),
+                path.display()
+            );
+        }
+        return Ok(());
+    }
     let os = release::os_release()?;
     let installed = match release::installed() {
         Ok(installed) => installed,
@@ -152,24 +200,26 @@ pub fn notice() -> Result<()> {
             return Err(error);
         }
     };
-    let path = state_dir().join("available.json");
     let report = match release::load_channel(crate::trust::Need::BestEffort) {
-        Ok(channel) => build_report(&os, &installed, &channel),
+        Ok(channel) => build_report(&os, &installed, &channel, automatic),
         Err(error) => {
             if error.downcast_ref::<KeyFileFault>().is_some() {
                 return Err(error);
             }
             if release::is_rejected(&error) {
                 eprintln!("recupdate: the update channel was refused: {error:#}");
-                rejected_report(&os, &installed, &error)
+                rejected_report(&os, &installed, &error, automatic)
             } else {
                 eprintln!("recupdate: could not check for an update: {error:#}");
                 // Offline or no channel yet: the old report stays; only the attempt is noted.
+                // Its `automatic` is set again too: a "false" left by an earlier `check = off`
+                // would otherwise outlive the line it came from.
                 if let Some(mut old) = std::fs::read(&path)
                     .ok()
                     .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
                     .filter(Value::is_object)
                 {
+                    old["automatic"] = json!(automatic);
                     old["attempted_at"] = json!(crate::util::now_rfc3339());
                     let mut text = serde_json::to_string(&old)?;
                     text.push('\n');
