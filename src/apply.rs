@@ -369,6 +369,9 @@ fn apply(report: Report, reinstall: bool) -> Result<()> {
         );
         let mut command = Command::new(recipe);
         command.args(["--system", "apply-release"]).arg(&folder);
+        if reinstall {
+            command.arg("--reinstall");
+        }
         run_child(report, command).map_err(recorded)?;
         intent.step = Step::Boot;
         write_intent(&intent).map_err(recorded)?;
