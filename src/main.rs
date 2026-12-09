@@ -45,6 +45,10 @@ enum Cmd {
     Fetch {
         #[arg(long)]
         json: bool,
+        /// Fetch the release even when it is the installed one (by default a
+        /// release at or below the installed serial is refused).
+        #[arg(long)]
+        reinstall: bool,
     },
     /// Download the category parts of the release this medium was built from, verify them
     /// against the signed manifest and unpack them into Recipe's package cache (root).
@@ -76,15 +80,25 @@ enum Cmd {
     Apply {
         #[arg(long)]
         json: bool,
+        /// Apply the release even when it is the installed one (by default a
+        /// release at or below the installed serial is refused).
+        #[arg(long)]
+        reinstall: bool,
     },
 }
 
 fn main() {
     let cli = Cli::parse();
     trust::set_overrides(cli.skip_revocation_check, cli.trust_revoked_key.clone());
+    let reinstall = |flag: bool| {
+        flag || std::env::var("RECUPDATE_REINSTALL").is_ok_and(|v| !v.is_empty() && v != "0")
+    };
     let result = match cli.cmd {
         Cmd::Check { json } => check::check(json),
-        Cmd::Fetch { json } => fetch::run(json),
+        Cmd::Fetch {
+            json,
+            reinstall: flag,
+        } => fetch::run(json, reinstall(flag)),
         Cmd::FetchParts {
             json,
             categories,
@@ -99,7 +113,10 @@ fn main() {
         Cmd::Notice => check::notice(),
         Cmd::NotifyUser => notify::run(),
         Cmd::AfterUpdate => after_update::run(),
-        Cmd::Apply { json } => apply::run(json),
+        Cmd::Apply {
+            json,
+            reinstall: flag,
+        } => apply::run(json, reinstall(flag)),
     };
     if let Err(error) = result {
         eprintln!("recupdate: {error:#}");

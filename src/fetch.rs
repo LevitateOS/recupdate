@@ -20,8 +20,8 @@ pub struct Report<'a> {
     pub progress: &'a dyn Fn(u64, u64),
 }
 
-pub fn run(json: bool) -> Result<()> {
-    match fetch(json) {
+pub fn run(json: bool, reinstall: bool) -> Result<()> {
+    match fetch(json, reinstall) {
         Ok(()) => Ok(()),
         Err(error) => {
             if json {
@@ -37,7 +37,7 @@ pub fn run(json: bool) -> Result<()> {
     }
 }
 
-fn fetch(json: bool) -> Result<()> {
+fn fetch(json: bool, reinstall: bool) -> Result<()> {
     let step = |n: u32, text: &str| {
         if json {
             println!("{}", json!({"event":"step","n":n,"of":4,"text":text}));
@@ -52,6 +52,22 @@ fn fetch(json: bool) -> Result<()> {
     };
     step(1, "Checking the release channel");
     let channel = crate::release::load_channel(crate::trust::Need::Required)?;
+    // A fetch names a release to install: it must be newer than the installed one, unless
+    // the reinstall flag says the same serial is wanted again. The channel itself accepts
+    // the installed serial (so `check` can report "up to date"); fetch does not.
+    if let Ok(installed) = crate::release::installed() {
+        let m = &channel.manifest;
+        anyhow::ensure!(
+            m.serial > installed.serial || (reinstall && m.serial == installed.serial),
+            "the channel holds {} {} (serial {}), which is not newer than the installed release {} (serial {}); nothing to fetch{}",
+            m.os,
+            m.version,
+            m.serial,
+            installed.os,
+            installed.serial,
+            if reinstall { "" } else { " (pass --reinstall to fetch the installed release again)" },
+        );
+    }
     if let Some(stale) = channel.freshness.as_ref().and_then(|f| f.stale.as_ref()) {
         // A plain line: recab passes it on in both of its modes.
         if json {

@@ -161,9 +161,9 @@ impl Report {
     }
 }
 
-pub fn run(json: bool) -> Result<()> {
+pub fn run(json: bool, reinstall: bool) -> Result<()> {
     let report = Report { json };
-    match apply(report) {
+    match apply(report, reinstall) {
         Ok(()) => Ok(()),
         Err(error) => {
             report.failed(&error);
@@ -214,7 +214,7 @@ system; nothing was changed. Run it from a root shell whose PATH includes /usr/b
     })
 }
 
-fn apply(report: Report) -> Result<()> {
+fn apply(report: Report, reinstall: bool) -> Result<()> {
     // SAFETY: geteuid has no preconditions.
     anyhow::ensure!(
         unsafe { libc::geteuid() } == 0,
@@ -264,13 +264,39 @@ fn apply(report: Report) -> Result<()> {
                     report.sub(&format!(
                         "{error:#}; downloading the channel's release to finish the update"
                     ));
-                    let channel = crate::release::load_channel(crate::trust::Need::Required).map_err(|e| {
+                    let channel = crate::release::load_channel(crate::trust::Need::Required)
+                        .map_err(|e| {
+                            anyhow!(
+                                "{e:#}; the interrupted update is still recorded in {}, run \
+`recupdate apply` again",
+                                intent_path().display()
+                            )
+                        })?;
+                    // The fallback downloads the channel's release to finish the update: it
+                    // must still be newer than what is installed (the fresh path refuses
+                    // anything else). Without this, a channel that moved back to the
+                    // installed serial would resume "successfully" without changing anything.
+                    let installed_now = crate::release::installed().map_err(|e| {
                         anyhow!(
                             "{e:#}; the interrupted update is still recorded in {}, run \
 `recupdate apply` again",
                             intent_path().display()
                         )
                     })?;
+                    if channel.manifest.serial <= installed_now.serial && !reinstall {
+                        anyhow::bail!(
+                            "the channel holds {} {} (serial {}), which is not newer than the installed release {} {} (serial {}); the interrupted update to {} (serial {}) is still recorded in {} (pass --reinstall to apply the installed release again)",
+                            channel.manifest.os,
+                            channel.manifest.version,
+                            channel.manifest.serial,
+                            installed_now.os,
+                            installed_now.version,
+                            installed_now.serial,
+                            intent.version,
+                            intent.serial,
+                            intent_path().display()
+                        );
+                    }
                     let folder = fetch(report, &channel).map_err(|e| {
                         anyhow!(
                             "{e:#}; the interrupted update is still recorded in {}, run \
@@ -289,7 +315,16 @@ fn apply(report: Report) -> Result<()> {
             let installed = crate::release::installed().map_err(unchanged)?;
             report.stale(&channel);
             let m = &channel.manifest;
-            if m.serial <= installed.serial {
+            anyhow::ensure!(
+                m.serial >= installed.serial,
+                "the channel holds {} {} (serial {}), which is older than the installed release {} (serial {}); refusing it",
+                m.os,
+                m.version,
+                m.serial,
+                installed.os,
+                installed.serial,
+            );
+            if m.serial == installed.serial && !reinstall {
                 report.done(
                     false,
                     &installed.version,

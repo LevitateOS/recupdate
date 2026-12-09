@@ -74,8 +74,10 @@ and named in `revocation_list.notes`; an entry naming a root key is ignored. `ap
 forward; `--skip-revocation-check` or `RECUPDATE_SKIP_REVOCATION_CHECK=1` goes on with the
 lists on disk. `check`, `notice` and network `fetch-parts` try the list and go on without
 it; `fetch-parts --from` and a resumed `apply` use only the lists on disk and print the
-date of the list they used. A 404 counts as checked only when this system knows no list.
-A base whose keys folder holds no `*.root.pub` cannot verify any list, so the online check
+date of the list they used. A 404 never counts as "no list" on a base that carries a
+root key: the published list must exist there, so a missing one means it was removed and
+the online check counts as not made. A base whose keys folder holds no `*.root.pub`
+cannot verify any list, so the online check
 counts as made without a fetch, and `revocation_list.notes` says that no list can apply.
 A signature by a withdrawn key is refused with its name, the list's date and the reason;
 `--trust-revoked-key NAME` or `RECUPDATE_TRUST_REVOKED_KEY=NAME` accepts that one key, with a

@@ -157,6 +157,7 @@ fn signature_lines(sig_text: &[u8], sig_what: &str) -> Result<Vec<[u8; 64]>> {
 
 #[derive(Deserialize, Clone)]
 struct RevocationFile {
+    kind: String,
     schema: u32,
     serial: u64,
     #[serde(default)]
@@ -309,6 +310,11 @@ fn verify_list(keys: &[TrustedKey], bytes: &[u8], sig: &[u8], what: &str) -> Res
         "{what} has schema {}, this recupdate understands schema 1",
         list.schema
     );
+    anyhow::ensure!(
+        list.kind == "revoked",
+        "{what} is not a list of withdrawn keys (its kind is {:?}, not \"revoked\"); a release manifest is not a revocation list",
+        list.kind
+    );
     Ok(list)
 }
 
@@ -422,12 +428,13 @@ pub fn load(need: Need) -> Result<Trust> {
                     crate::net::net_error(&error),
                     Some(crate::net::NetError::Status { code: 404, .. })
                 );
-                if not_found && floor.is_none() && remembered.is_none() {
-                    // This machine never knew a list, and none is published.
-                    checked = true;
-                } else if not_found {
+                if not_found {
+                    // A missing published list is never "no list" on a base that carries a
+                    // root key: the list is published together with the root key, so a 404
+                    // means it was removed. Only a base without a root key (handled above)
+                    // may count a missing list as none.
                     unchecked_reason = Some(format!(
-                        "{url} is missing (HTTP 404), but this computer knows a list of withdrawn keys, so the published one was removed"
+                        "{url} is missing (HTTP 404), but this base carries a root key, so the published list must exist"
                     ));
                 } else {
                     unchecked_reason = Some(format!("{error:#}"));
