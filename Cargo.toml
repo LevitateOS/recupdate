@@ -31,6 +31,6 @@ zstd = "0.13"
 # and the A/B facts (to refuse an A/B installation).
 target-root = { path = "../recstrap/target-root" }
 recpart = { path = "../recpart" }
-recinit = { path = "../recinit", default-features = false }
+recinit = { path = "../recinit", default-features = false, features = ["inspect"] }
 # The ESP check and the firmware variables (systemd-boot's Loader* variables).
 recboot = { path = "../recboot" }

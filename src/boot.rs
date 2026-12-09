@@ -361,8 +361,15 @@ impl Boot {
     }
 
     /// The boot step: see the module documentation. A failure before the default is set
-    /// removes what this step wrote and leaves the old entry the default.
-    pub fn install(&self, folder: &Path, manifest: &Manifest) -> Result<Installed> {
+    /// removes what this step wrote and leaves the old entry the default. On an encrypted
+    /// root the release's initramfs needs the unlock step, checked after unpacking it and
+    /// before anything is written, unless `allow_initramfs_without_unlock`.
+    pub fn install(
+        &self,
+        folder: &Path,
+        manifest: &Manifest,
+        allow_initramfs_without_unlock: bool,
+    ) -> Result<Installed> {
         let dir_name = format!("{}-{}", self.prefix, manifest.serial);
         let entry_name = format!("{dir_name}.conf");
         let previous = self.booted_title();
@@ -382,6 +389,17 @@ replace; refusing to change the files the system runs from",
         }
 
         let files = unpack(folder, manifest)?;
+        // An encrypted root refuses a release whose initramfs cannot unlock
+        // it before anything is written: the system would not boot.
+        if root_encrypted()? && !allow_initramfs_without_unlock {
+            recinit::installed::check_luks_unlock_initramfs(&files.dir.join(INITRD_FILE)).map_err(
+                |err| {
+                    anyhow!(
+                        "this release's initramfs cannot unlock the encrypted root ({err}); the system would not boot. Nothing was changed. Override: --allow-initramfs-without-unlock (for a person who will replace the initramfs before the first boot)"
+                    )
+                },
+            )?;
+        }
         let dir = self.esp.join(&dir_name);
         let entry_path = self.esp.join(ENTRIES_DIR).join(&entry_name);
         let written = (|| -> Result<()> {
@@ -499,6 +517,27 @@ replace; refusing to change the files the system runs from",
         }
         let _ = target_root::sync_dir(&self.esp);
     }
+}
+
+/// Whether the running root partition is a LUKS container (this mutable
+/// installation is encrypted).
+fn root_encrypted() -> Result<bool> {
+    let cmdline = fs::read_to_string(CMDLINE).with_context(|| format!("reading {CMDLINE}"))?;
+    let root = root_word(&cmdline)
+        .ok_or_else(|| anyhow!("the kernel command line has no root="))?
+        .to_string();
+    if root.starts_with("/dev/mapper/") {
+        return Ok(true);
+    }
+    let device = if let Some(path) = root.strip_prefix("/dev/") {
+        PathBuf::from(format!("/dev/{path}"))
+    } else if let Some((tag, value)) = root.split_once('=') {
+        target_root::device_with_tag(&tag.to_ascii_uppercase(), value)?
+            .ok_or_else(|| anyhow!("no device matches root={root}"))?
+    } else {
+        bail!("unsupported root={root} (PARTUUID=, UUID=, LABEL= or /dev/...)");
+    };
+    Ok(target_root::blkid_tag(&device, "TYPE")?.is_some_and(|kind| kind == "crypto_LUKS"))
 }
 
 /// The unpacked kernel and initramfs; the folder is removed when dropped.

@@ -161,9 +161,9 @@ impl Report {
     }
 }
 
-pub fn run(json: bool, reinstall: bool) -> Result<()> {
+pub fn run(json: bool, reinstall: bool, allow_initramfs_without_unlock: bool) -> Result<()> {
     let report = Report { json };
-    match apply(report, reinstall) {
+    match apply(report, reinstall, allow_initramfs_without_unlock) {
         Ok(()) => Ok(()),
         Err(error) => {
             report.failed(&error);
@@ -214,7 +214,7 @@ system; nothing was changed. Run it from a root shell whose PATH includes /usr/b
     })
 }
 
-fn apply(report: Report, reinstall: bool) -> Result<()> {
+fn apply(report: Report, reinstall: bool, allow_initramfs_without_unlock: bool) -> Result<()> {
     // SAFETY: geteuid has no preconditions.
     anyhow::ensure!(
         unsafe { libc::geteuid() } == 0,
@@ -381,7 +381,7 @@ fn apply(report: Report, reinstall: bool) -> Result<()> {
 
     report.step(4, "Installing the new kernel as the default boot entry");
     let installed = crate::boot::prepare()
-        .and_then(|boot| boot.install(&folder, &manifest))
+        .and_then(|boot| boot.install(&folder, &manifest, allow_initramfs_without_unlock))
         .map_err(|error| {
             anyhow!(
                 "{error:#}; the release is applied, but the previous kernel stays the default \

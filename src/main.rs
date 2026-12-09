@@ -84,6 +84,10 @@ enum Cmd {
         /// release at or below the installed serial is refused).
         #[arg(long)]
         reinstall: bool,
+        /// Accept a release initramfs without the unlock step on an encrypted
+        /// root (a person who will replace the initramfs before the first boot).
+        #[arg(long)]
+        allow_initramfs_without_unlock: bool,
     },
 }
 
@@ -116,7 +120,8 @@ fn main() {
         Cmd::Apply {
             json,
             reinstall: flag,
-        } => apply::run(json, reinstall(flag)),
+            allow_initramfs_without_unlock,
+        } => apply::run(json, reinstall(flag), allow_initramfs_without_unlock),
     };
     if let Err(error) = result {
         eprintln!("recupdate: {error:#}");
