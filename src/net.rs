@@ -109,6 +109,9 @@ pub fn download(
     if have == size {
         progress(size);
         return if size == 0 {
+            // The caller renames this file into place: leave the empty
+            // file the early return used to skip creating.
+            fs::File::create(part)?;
             Ok(crate::util::hex(&Sha256::new().finalize()))
         } else {
             sha256_file(part)
@@ -130,7 +133,7 @@ pub fn download(
     };
     let resumed = response.status() == 206;
     let mut file = if resumed {
-        fs::OpenOptions::new().append(true).open(part)?
+        fs::OpenOptions::new().append(true).create(true).open(part)?
     } else {
         have = 0;
         fs::File::create(part)?

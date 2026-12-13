@@ -26,55 +26,68 @@ fn warning_memory_file() -> PathBuf {
     memory_dir().join("last-warning")
 }
 
-/// One notification per new stale reason or channel error in the report.
+/// The last support warning this user was shown, remembered separately
+/// from the channel warning: a broken channel must not suppress the
+/// support notice (that is exactly when "update to stay supported"
+/// matters), and flipping between the two must not re-notify either.
+fn support_memory_file() -> PathBuf {
+    memory_dir().join("last-support-warning")
+}
+
+/// Show `title`/`body` unless `memory` already holds `key`.
+fn notify_once(memory: &PathBuf, key: &str, title: &str, body: &str) -> Result<()> {
+    if fs::read_to_string(memory).ok().as_deref().map(str::trim) == Some(key) {
+        return Ok(());
+    }
+    send(title, body)?;
+    fs::create_dir_all(memory_dir())?;
+    fs::write(memory, format!("{key}\n"))
+        .with_context(|| format!("writing {}", memory.display()))?;
+    Ok(())
+}
+
+/// One notification per new stale reason or channel error in the report,
+/// and independently one when the release line's support is ending or
+/// has ended.
 fn warn(report: &serde_json::Value) -> Result<()> {
     let channel = &report["channel"];
-    let (key, title, body) = if let Some(error) = channel["error"].as_str() {
-        (
-            format!("error: {error}"),
-            "The update channel could not be verified".to_owned(),
-            format!(
+    if let Some(error) = channel["error"].as_str() {
+        notify_once(
+            &warning_memory_file(),
+            &format!("error: {error}"),
+            "The update channel could not be verified",
+            &format!(
                 "{error}. Updates are not shown until this is solved; see {}",
                 crate::trust::CHANNEL_HELP_URL
             ),
-        )
+        )?;
     } else if let Some(reason) = channel["stale"]["reason"].as_str() {
-        (
-            format!("stale: {reason}"),
-            "The update channel is out of date".to_owned(),
-            channel["stale"]["message"]
-                .as_str()
-                .unwrap_or(reason)
-                .to_owned(),
-        )
-    } else if let Some(state) = report["support_state"]
+        notify_once(
+            &warning_memory_file(),
+            &format!("stale: {reason}"),
+            "The update channel is out of date",
+            channel["stale"]["message"].as_str().unwrap_or(reason),
+        )?;
+    }
+    if let Some(state) = report["support_state"]
         .as_str()
         .filter(|state| *state == "ending" || *state == "ended")
     {
         let end = report["support_end"].as_str().unwrap_or("");
-        (
-            format!("support: {state}:{end}"),
-            if state == "ending" {
-                "Support for this release line is ending".to_owned()
-            } else {
-                "Support for this release line has ended".to_owned()
-            },
-            format!(
-                "Support for this release line {} on {end}. Update to the latest release to stay supported.",
-                if state == "ending" { "ends" } else { "ended" }
+        let (title, verb) = if state == "ending" {
+            ("Support for this release line is ending", "ends")
+        } else {
+            ("Support for this release line has ended", "ended")
+        };
+        notify_once(
+            &support_memory_file(),
+            &format!("support: {state}:{end}"),
+            title,
+            &format!(
+                "Support for this release line {verb} on {end}. Update to the latest release to stay supported."
             ),
-        )
-    } else {
-        return Ok(());
-    };
-    let memory = warning_memory_file();
-    if fs::read_to_string(&memory).ok().as_deref().map(str::trim) == Some(key.as_str()) {
-        return Ok(());
+        )?;
     }
-    send(&title, &body)?;
-    fs::create_dir_all(memory_dir())?;
-    fs::write(&memory, format!("{key}\n"))
-        .with_context(|| format!("writing {}", memory.display()))?;
     Ok(())
 }
 

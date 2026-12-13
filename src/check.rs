@@ -22,20 +22,42 @@ pub fn report() -> Result<Value> {
     Ok(build_report(&os, &installed, &state, &channel, automatic))
 }
 
-/// How the declared support end (`SUPPORT_END`) stands today: `"ok"`, `"ending"`
-/// (30 days or less left) or `"ended"`; `None` when the variant declares none
-/// or the date is not `YYYY-MM-DD`. The policy is in docs/support-policy.md.
-fn support_state(os: &crate::release::OsRelease) -> Option<&'static str> {
+/// Days from today until the declared support end, when the os-release
+/// declares a real calendar date as `SUPPORT_END` (`YYYY-MM-DD`, month
+/// lengths and leap years honoured); `None` when undeclared or invalid —
+/// an impossible date such as 2027-02-30 is not a date at all, and
+/// `days_from_civil` would silently roll it into March.
+fn support_days_left(os: &crate::release::OsRelease) -> Option<i64> {
     let end = os.support_end.as_deref()?;
     let mut parts = end.split('-');
     let year: i64 = parts.next()?.parse().ok()?;
     let month: i64 = parts.next()?.parse().ok()?;
     let day: i64 = parts.next()?.parse().ok()?;
-    if parts.next().is_some() || !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+    if parts.next().is_some() {
         return None;
     }
-    let left =
-        crate::util::days_from_civil(year, month, day) - crate::util::now_secs().div_euclid(86_400);
+    let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+    let month_days = match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if leap => 29,
+        2 => 28,
+        _ => return None,
+    };
+    if !(1..=month_days).contains(&day) {
+        return None;
+    }
+    Some(
+        crate::util::days_from_civil(year, month, day)
+            - crate::util::now_secs().div_euclid(86_400),
+    )
+}
+
+/// How the declared support end stands today: `"ok"`, `"ending"` (30 days
+/// or less left) or `"ended"`; `None` when undeclared or invalid. The
+/// policy is in docs/support-policy.md.
+fn support_state(os: &crate::release::OsRelease) -> Option<&'static str> {
+    let left = support_days_left(os)?;
     Some(if left < 0 {
         "ended"
     } else if left <= 30 {
@@ -112,7 +134,7 @@ fn build_report(
         "available": available,
         "interrupted": interrupted(),
         "automatic": automatic,
-        "support_end": os.support_end,
+        "support_end": support_days_left(os).map(|_| os.support_end.clone()).flatten(),
         "support_state": support_state(os),
         "checked_at": crate::util::now_rfc3339(),
         "channel": channel.freshness.as_ref().map(|f| f.to_json()),
@@ -163,6 +185,14 @@ pub fn refresh(installed: &crate::release::Installed, state: &crate::release::St
     }
     report["installed"] = json!({ "version": installed.version, "serial": installed.serial });
     report["interrupted"] = interrupted();
+    // The kept report's support state, refreshed like the installed
+    // release: os-release is local, and the line may have ended since
+    // this report was written.
+    if let Ok(os) = crate::release::os_release() {
+        report["support_end"] =
+            json!(support_days_left(&os).map(|_| os.support_end.clone()).flatten());
+        report["support_state"] = json!(support_state(&os));
+    }
     let mut text = serde_json::to_string(&report)?;
     text.push('\n');
     crate::util::write_atomic(&path, text.as_bytes(), 0o644)
@@ -184,7 +214,7 @@ fn rejected_report(
         "available": null,
         "interrupted": null,
         "automatic": automatic,
-        "support_end": os.support_end,
+        "support_end": support_days_left(os).map(|_| os.support_end.clone()).flatten(),
         "support_state": support_state(os),
         "checked_at": crate::util::now_rfc3339(),
         "channel": { "error": line },
