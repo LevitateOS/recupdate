@@ -134,7 +134,7 @@ fn build_report(
         "available": available,
         "interrupted": interrupted(),
         "automatic": automatic,
-        "support_end": support_days_left(os).map(|_| os.support_end.clone()).flatten(),
+        "support_end": support_days_left(os).and_then(|_| os.support_end.clone()),
         "support_state": support_state(os),
         "checked_at": crate::util::now_rfc3339(),
         "channel": channel.freshness.as_ref().map(|f| f.to_json()),
@@ -190,7 +190,7 @@ pub fn refresh(installed: &crate::release::Installed, state: &crate::release::St
     // this report was written.
     if let Ok(os) = crate::release::os_release() {
         report["support_end"] =
-            json!(support_days_left(&os).map(|_| os.support_end.clone()).flatten());
+            json!(support_days_left(&os).and_then(|_| os.support_end.clone()));
         report["support_state"] = json!(support_state(&os));
     }
     let mut text = serde_json::to_string(&report)?;
@@ -214,7 +214,7 @@ fn rejected_report(
         "available": null,
         "interrupted": null,
         "automatic": automatic,
-        "support_end": support_days_left(os).map(|_| os.support_end.clone()).flatten(),
+        "support_end": support_days_left(os).and_then(|_| os.support_end.clone()),
         "support_state": support_state(os),
         "checked_at": crate::util::now_rfc3339(),
         "channel": { "error": line },
