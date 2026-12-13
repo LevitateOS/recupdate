@@ -4,7 +4,7 @@
 //! A mutable installation is set up by `recsetup --boot mutable`, which runs the live medium's
 //! `recab init --mode mutable`: systemd-boot on the ESP (mounted at `/boot`), one entry
 //! `loader/entries/<ID>.conf` loading `/<ID>/vmlinuz` and `/<ID>/initramfs.img` with
-//! `options root=PARTUUID=<root> ro rootwait panic=10 <extra>`, `loader.conf`'s `default`
+//! `options root=PARTUUID=<root> ro rootwait panic=10 quiet loglevel=3 <extra>`, `loader.conf`'s `default`
 //! and the firmware's `LoaderEntryDefault` naming it. `<ID>` is the os-release `ID`. Nothing
 //! A/B is put into the system: no `/var/lib/recab/installation.json`, no
 //! `/usr/lib/recab/immutable`, no `recab-started` service and no `recab.immutable` on the
@@ -200,8 +200,9 @@ pub struct Boot {
 pub struct Installed {
     /// The new default entry's file name.
     pub entry: String,
-    /// The title of the entry that stays as the second.
-    pub previous: String,
+    /// The title of the entry that stays as the second; None when the system runs from
+    /// `entry` already and nothing was written.
+    pub previous: Option<String>,
 }
 
 /// Every check the boot step needs, and nothing changed: the ESP mounted read-write at
@@ -372,12 +373,11 @@ impl Boot {
     ) -> Result<Installed> {
         let dir_name = format!("{}-{}", self.prefix, manifest.serial);
         let entry_name = format!("{dir_name}.conf");
-        let previous = self.booted_title();
         if stem(&self.booted_id).eq_ignore_ascii_case(&dir_name) {
             // The system already runs this release's kernel from this entry.
             return Ok(Installed {
                 entry: self.booted_id.clone(),
-                previous,
+                previous: None,
             });
         }
         if self.booted.dirs().contains(&dir_name.to_ascii_lowercase()) {
@@ -431,7 +431,7 @@ replace; refusing to change the files the system runs from",
         self.prune(&entry_name);
         Ok(Installed {
             entry: entry_name,
-            previous,
+            previous: Some(self.booted_title()),
         })
     }
 
