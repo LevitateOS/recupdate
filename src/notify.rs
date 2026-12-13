@@ -69,11 +69,18 @@ fn warn(report: &serde_json::Value) -> Result<()> {
             channel["stale"]["message"].as_str().unwrap_or(reason),
         )?;
     }
-    if let Some(state) = report["support_state"]
-        .as_str()
-        .filter(|state| *state == "ending" || *state == "ended")
-    {
-        let end = report["support_end"].as_str().unwrap_or("");
+    // The support state is a local fact (os-release and today's date): read here, not from
+    // the report, which may be old, from a machine that is offline, or not written at all.
+    // The report's own state is the fallback when os-release cannot be read.
+    let local = crate::check::local_support().unwrap_or_else(|| {
+        let state = report["support_state"]
+            .as_str()
+            .filter(|state| *state == "ending" || *state == "ended")?;
+        let state = if state == "ending" { "ending" } else { "ended" };
+        Some((state, report["support_end"].as_str().unwrap_or("").to_owned()))
+    });
+    if let Some((state, end)) = local {
+        let end = end.as_str();
         let (title, verb) = if state == "ending" {
             ("Support for this release line is ending", "ends")
         } else {
@@ -156,8 +163,16 @@ pub fn run() -> Result<()> {
     }
     let path = crate::check::state_dir().join("available.json");
     let report: serde_json::Value = match fs::read_to_string(&path) {
-        Ok(text) => serde_json::from_str(&text)
-            .with_context(|| format!("{} is not JSON", path.display()))?,
+        Ok(text) => match serde_json::from_str(&text) {
+            Ok(report) => report,
+            Err(error) => {
+                // The support warning does not depend on the report: show it, then fail as before.
+                if let Err(e) = warn(&serde_json::Value::Null) {
+                    eprintln!("recupdate: notify-user: the channel warning was not shown: {e:#}");
+                }
+                return Err(error).with_context(|| format!("{} is not JSON", path.display()));
+            }
+        },
         Err(_) => serde_json::Value::Null, // no check has run yet
     };
     if let Err(error) = warn(&report) {

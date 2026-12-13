@@ -26,13 +26,22 @@ pub fn report() -> Result<Value> {
 /// declares a real calendar date as `SUPPORT_END` (`YYYY-MM-DD`, month
 /// lengths and leap years honoured); `None` when undeclared or invalid —
 /// an impossible date such as 2027-02-30 is not a date at all, and
-/// `days_from_civil` would silently roll it into March.
+/// `days_from_civil` would silently roll it into March. Only the zero-padded
+/// digits of the contract's own rule count: `2027-1-5` and `+2027-01-05` are
+/// no dates here (`str::parse` would take the latter and the former).
 fn support_days_left(os: &crate::release::OsRelease) -> Option<i64> {
     let end = os.support_end.as_deref()?;
     let mut parts = end.split('-');
-    let year: i64 = parts.next()?.parse().ok()?;
-    let month: i64 = parts.next()?.parse().ok()?;
-    let day: i64 = parts.next()?.parse().ok()?;
+    let mut number = |width: usize| -> Option<i64> {
+        let part = parts.next()?;
+        if part.len() != width || !part.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        part.parse().ok()
+    };
+    let year = number(4)?;
+    let month = number(2)?;
+    let day = number(2)?;
     if parts.next().is_some() {
         return None;
     }
@@ -65,6 +74,39 @@ fn support_state(os: &crate::release::OsRelease) -> Option<&'static str> {
     } else {
         "ok"
     })
+}
+
+/// Put the support end and state of this computer's os-release into a kept
+/// report, replacing what it held: both are local facts (the declared date and
+/// today's date), so they stay true without the network or the daily check. An
+/// os-release without a valid `SUPPORT_END` leaves them null, never the old values.
+fn set_support(report: &mut Value, os: &crate::release::OsRelease) {
+    report["support_end"] = json!(support_days_left(os).and_then(|_| os.support_end.clone()));
+    report["support_state"] = json!(support_state(os));
+}
+
+/// The support warning line for a support state, if it calls for one.
+pub fn support_line(state: Option<&str>, end: &str) -> Option<String> {
+    let verb = match state? {
+        "ending" => "ends",
+        "ended" => "ended",
+        _ => return None,
+    };
+    Some(format!(
+        "Support for this release line {verb} on {end}; update to the latest release to stay supported."
+    ))
+}
+
+/// The support state of this computer's os-release, for readers that have no
+/// report to ask (`notify-user`): `None` when os-release cannot be read, else
+/// `Some(Some((state, end)))` when a warning is due and `Some(None)` when not.
+pub fn local_support() -> Option<Option<(&'static str, String)>> {
+    let os = crate::release::os_release().ok()?;
+    Some(
+        support_state(&os)
+            .filter(|s| *s == "ending" || *s == "ended")
+            .zip(os.support_end),
+    )
 }
 
 /// An apply that began changing the system and did not finish (`recupdate apply` finishes it).
@@ -189,9 +231,7 @@ pub fn refresh(installed: &crate::release::Installed, state: &crate::release::St
     // release: os-release is local, and the line may have ended since
     // this report was written.
     if let Ok(os) = crate::release::os_release() {
-        report["support_end"] =
-            json!(support_days_left(&os).and_then(|_| os.support_end.clone()));
-        report["support_state"] = json!(support_state(&os));
+        set_support(&mut report, &os);
     }
     let mut text = serde_json::to_string(&report)?;
     text.push('\n');
@@ -228,7 +268,21 @@ pub fn stale_message(report: &Value) -> Option<&str> {
 }
 
 pub fn check(json: bool) -> Result<()> {
-    let report = report()?;
+    let report = match report() {
+        Ok(report) => report,
+        Err(error) => {
+            // An unreachable channel says nothing about the support line, which is
+            // decided by this computer alone: say it before the error.
+            if !json {
+                if let Some(Some((state, end))) = local_support() {
+                    if let Some(line) = support_line(Some(state), &end) {
+                        println!("{line}");
+                    }
+                }
+            }
+            return Err(error);
+        }
+    };
     if json {
         println!("{}", serde_json::to_string(&report)?);
     } else {
@@ -241,16 +295,11 @@ pub fn check(json: bool) -> Result<()> {
         if let Some(message) = stale_message(&report) {
             println!("{message}");
         }
-        match report["support_state"].as_str() {
-            Some("ending") => println!(
-                "Support for this release line ends on {}; update to the latest release to stay supported.",
-                report["support_end"].as_str().unwrap_or("")
-            ),
-            Some("ended") => println!(
-                "Support for this release line ended on {}; update to the latest release to stay supported.",
-                report["support_end"].as_str().unwrap_or("")
-            ),
-            _ => {}
+        if let Some(line) = support_line(
+            report["support_state"].as_str(),
+            report["support_end"].as_str().unwrap_or(""),
+        ) {
+            println!("{line}");
         }
         if report["revocations"] == "unchecked" {
             println!(
@@ -308,13 +357,16 @@ pub fn check(json: bool) -> Result<()> {
 ///
 /// `check = off` in `/etc/recupdate.conf` (`RECUPDATE_CONFIG` names another file) ends it
 /// before any network access: one line on stderr, exit 0, and the last report is kept with
-/// `"automatic": false`. A report that cannot be read is left as it is, and a line on stderr
-/// names the file and the fix.
+/// `"automatic": false`; its `support_end` and `support_state` are worked out again from
+/// os-release and today's date (a local fact,
+/// true without any check). A report that cannot be read is left as it is, and a line on
+/// stderr names the file and the fix.
 ///
 /// A check that could not be made is a normal outcome for a background job: the machine is
 /// offline, the channel does not exist yet (404), the system has no release record or no
 /// release key. It prints one line to stderr, keeps the old `available.json` (setting its
-/// `automatic` again and recording the time of the attempt in its `attempted_at`) and exits 0,
+/// `automatic` again, recording the time of the attempt in its `attempted_at` and working out
+/// its `support_end` and `support_state` again, as with `check = off`) and exits 0,
 /// so the timer's unit does not count as failed. A channel that downloads and is refused (signature, withdrawn key, schema, OS,
 /// serial) is not that: `available.json` then carries `"channel": {"error": "<one line>"}`,
 /// which `notify-user` turns into a notification, and the job still exits 0. A fault of this
@@ -337,6 +389,9 @@ pub fn notice() -> Result<()> {
             .filter(Value::is_object)
         {
             old["automatic"] = json!(false);
+            if let Ok(os) = release::os_release() {
+                set_support(&mut old, &os);
+            }
             let mut text = serde_json::to_string(&old)?;
             text.push('\n');
             crate::util::write_atomic(&path, text.as_bytes(), 0o644)?;
@@ -388,6 +443,7 @@ pub fn notice() -> Result<()> {
                 {
                     old["automatic"] = json!(automatic);
                     old["attempted_at"] = json!(crate::util::now_rfc3339());
+                    set_support(&mut old, &os);
                     let mut text = serde_json::to_string(&old)?;
                     text.push('\n');
                     crate::util::write_atomic(&path, text.as_bytes(), 0o644)?;
