@@ -51,14 +51,18 @@ fn fetch(json: bool, reinstall: bool) -> Result<()> {
         }
     };
     step(1, "Checking the release channel");
-    let channel = crate::release::load_channel(crate::trust::Need::Required)?;
+    let installed = crate::release::installed()?;
+    let state = crate::release::state(&installed);
+    let channel = crate::release::load_next(crate::trust::Need::Required, &installed, &state)?;
     // A fetch names a release to install: it must be newer than the installed one, unless
-    // the reinstall flag says the same serial is wanted again. The channel itself accepts
-    // the installed serial (so `check` can report "up to date"); fetch does not.
-    if let Ok(installed) = crate::release::installed() {
+    // that one is only partly installed or the reinstall flag says it is wanted again. The
+    // channel itself accepts the installed serial (so `check` can report "up to date");
+    // fetch does not.
+    {
         let m = &channel.manifest;
         anyhow::ensure!(
-            m.serial > installed.serial || (reinstall && m.serial == installed.serial),
+            m.serial > installed.serial
+                || (m.serial == installed.serial && (reinstall || !state.unfinished.is_empty())),
             "the channel holds {} {} (serial {}), which is not newer than the installed release {} (serial {}); nothing to fetch{}",
             m.os,
             m.version,
@@ -110,15 +114,7 @@ pub fn into_cache(channel: &Verified, report: &Report) -> Result<PathBuf> {
     fs::set_permissions(&cache, fs::Permissions::from_mode(0o755))?;
     fs::set_permissions(&dir, fs::Permissions::from_mode(0o755))?;
 
-    let parts: [(&str, &Archive, &str); 3] = [
-        ("base.tar.zst", &m.base, "Downloading the base"),
-        ("boot.tar.zst", &m.boot, "Downloading the boot files"),
-        ("recipes.tar.zst", &m.recipes, "Downloading the recipes"),
-    ];
-    for (i, (name, archive, text)) in parts.iter().enumerate() {
-        (report.step)(i as u32 + 1, text);
-        get_archive(&dir, name, archive, channel.plain_http, report)?;
-    }
+    archives(&dir, channel, report)?;
 
     // The verified manifest and its signature go last: their presence marks a complete fetch.
     crate::util::write_atomic(&dir.join("release.json"), &channel.bytes, 0o644)?;
@@ -139,6 +135,22 @@ pub fn into_cache(channel: &Verified, report: &Report) -> Result<PathBuf> {
     Ok(dir)
 }
 
+/// The release's three archives in `dir`: one that is there with the manifest's SHA-256
+/// stays, any other is downloaded.
+pub fn archives(dir: &Path, release: &Verified, report: &Report) -> Result<()> {
+    let m = &release.manifest;
+    let parts: [(&str, &Archive, &str); 3] = [
+        ("base.tar.zst", &m.base, "Downloading the base"),
+        ("boot.tar.zst", &m.boot, "Downloading the boot files"),
+        ("recipes.tar.zst", &m.recipes, "Downloading the recipes"),
+    ];
+    for (i, (name, archive, text)) in parts.iter().enumerate() {
+        (report.step)(i as u32 + 1, text);
+        get_archive(dir, name, archive, release.plain_http, report)?;
+    }
+    Ok(())
+}
+
 pub fn get_archive(
     dir: &Path,
     name: &str,
@@ -146,11 +158,6 @@ pub fn get_archive(
     plain_http: bool,
     report: &Report,
 ) -> Result<()> {
-    ensure!(
-        archive.url.starts_with("https://") || (plain_http && archive.url.starts_with("http://")),
-        "the manifest's address for {name} is not allowed: {} (https is required; http is accepted only when the channel itself is an http:// address)",
-        archive.url
-    );
     ensure!(
         archive.sha256.len() == 64 && archive.sha256.bytes().all(|b| b.is_ascii_hexdigit()),
         "the manifest's sha256 for {name} is not a SHA-256"
@@ -165,14 +172,24 @@ pub fn get_archive(
         (report.progress)(archive.size, archive.size);
         return Ok(());
     }
+    ensure!(
+        archive.url.starts_with("https://") || (plain_http && archive.url.starts_with("http://")),
+        "the manifest's address for {name} is not allowed: {} (https is required; http is accepted only when the channel itself is an http:// address)",
+        archive.url
+    );
     let part = dir.join(format!("{name}.part"));
-    crate::net::download(&archive.url, &part, archive.size, &mut |done| {
-        (report.progress)(done, archive.size)
-    })?;
-    let got = crate::net::sha256_file(&part)?;
-    if got != want {
-        let _ = fs::remove_file(&part);
-        anyhow::bail!(
+    loop {
+        let resumed = part.exists();
+        let got = crate::net::download(&archive.url, &part, archive.size, &mut |done| {
+            (report.progress)(done, archive.size)
+        })?;
+        if got == want {
+            break;
+        }
+        fs::remove_file(&part).with_context(|| format!("removing {}", part.display()))?;
+        // The start kept from an earlier run can be damaged (a power loss): once more, whole.
+        ensure!(
+            resumed,
             "{name} has SHA-256 {got}, the signed manifest says {want}; the download was removed"
         );
     }

@@ -8,15 +8,18 @@ window and decides nothing: recab, the mutable updater and the apps call it. Des
 
 | Command | Who | What |
 | --- | --- | --- |
-| `recupdate check [--json]` | anyone | Fetch the channel file, verify it, say whether a newer release exists, and whether an apply was interrupted. Exit 0 whether or not one exists; non-zero with the reason on stderr when the check failed. |
-| `recupdate fetch [--json]` | root | Download the release's `base`, `boot` and `recipes` archives into the cache folder and verify each SHA-256. Interrupted downloads resume. |
+| `recupdate check [--json]` | anyone | Fetch the channel file, verify it, say whether a newer release exists, whether the installed one is only partly installed (below), and whether an apply was interrupted. Exit 0 whether or not one exists; non-zero with the reason on stderr when the check failed. |
+| `recupdate fetch [--json]` | root | Download the release's `base`, `boot` and `recipes` archives into the cache folder and verify each SHA-256. Interrupted downloads resume. Refuses the installed serial unless that release is only partly installed or `--reinstall` is given. |
 | `recupdate fetch-parts [--json] [--categories a,b] [--from DIR] [--list]` | root | Download the category parts of the release this medium was built from, verify them and unpack them into Recipe's package cache (below). |
 | `recupdate notice` | root | Run the check and write `available.json`. Run daily by a timer. A failed check keeps the previous file. `check = off` in `/etc/recupdate.conf` stops it before it touches the network (below). |
-| `recupdate notify-user` | each user | Read `available.json`; send one desktop notification per new serial (`notify-send`, else `gdbus call`), and one per new channel error or stale reason. Its line names the Recab app on an A/B system and the Updater otherwise, decided by the A/B facts (the kernel option, recab's installation record, the root marker), never by whether `/usr/bin/recab` exists: every base carries recab. It also sends one notification per entry of the after-update check of a release the user has not seen. A notification that cannot be sent is logged to stderr and the others still go out. |
-| `recupdate after-update` | root, at boot | Once per installed release: run `recipe --system check-libraries --json` and write `after-update.json` (below). Does nothing when `checked-serial` already names the installed serial. Never fails: a check that could not run is written into the file and tried again at the next boot. |
+| `recupdate notify-user` | each user | Read `available.json`; send one desktop notification per new serial (`notify-send`, else `gdbus call`), one when the installed release is only partly installed (asked of Recipe, not read from the file), and one per new channel error or stale reason. Its line names the Recab app on an A/B system and the Updater otherwise, decided by the A/B facts (the kernel option, recab's installation record, the root marker), never by whether `/usr/bin/recab` exists: every base carries recab. It also sends one notification per entry of the after-update check of a release the user has not seen. A notification that cannot be sent is logged to stderr and the others still go out. |
+| `recupdate after-update` | root, at boot | Once per installed release: run `recipe --system check-libraries --json` and write `after-update.json` (below). Does nothing when `checked-serial` already names the installed serial and the release is complete. It also brings `available.json` up to date with what is installed now, without the network. Never fails: a check that could not run is written into the file and tried again at the next boot. |
 | `recupdate apply [--json]` | root | Install the channel's release on a mutable installation (below). Refuses an A/B installation and names `recab update`. |
 
 `check --json` prints `{"schema":1,"os":…,"installed":{"version","serial"},"available":null | {…},"interrupted":null | {"version","serial"},"automatic":true | false,"checked_at":…,"channel":{"issued","expires","signer","stale":null | {"reason","since","message"}},"revocations":"checked" | "unchecked","revocation_list":{"date","notes":[…]}}`.
+`available` is `{"version","serial","date","notes","download_bytes","unfinished":[…]}`; `unfinished`
+is empty for a newer release. `channel` is null when the channel could not be reached and the answer is
+about the partly installed release in the cache (below).
 `automatic` is false while `/etc/recupdate.conf` says `check = off`; `check` still asks
 whenever it is run.
 `notice` writes the same report to `available.json`; when the channel is refused (bad
@@ -27,6 +30,25 @@ instead, and when the network or the server fails it keeps the previous file and
 the system and did not finish, so the updater offers "Finish the update" (which runs
 `recupdate apply`). An unreadable record shows as `{"version":"","serial":0}`; `apply` then
 says what is wrong with it.
+
+## A partly installed release
+
+The update from 1.0 installs the new base alone, and the groups follow in a second step
+(`docs/release-engineering.md`, section 6, "Updating from 1.0 takes two steps"). `recipe --system
+release-state --json` says which packages of the installed release are left (`unfinished`) and whether
+it is complete. A Recipe that cannot answer counts as "complete", with a line on stderr.
+
+While packages are left:
+
+- `check` and `notice` report the installed release itself in `available`, with their names in
+  `unfinished`; `download_bytes` counts the archives no longer in the cache folder. A newer release
+  takes its place, and installing that one updates the packages too.
+- `fetch` and `apply` (and through `fetch`, `recab update`) take the installed serial again without
+  `--reinstall`.
+- When the channel cannot be reached, they go on with `<cache>/<serial>`, with the signature and the
+  hashes checked again. A channel that answers and is refused stays refused.
+
+A complete release is "up to date", as ever.
 
 ## The daily check switch
 
@@ -141,7 +163,7 @@ lines of the downloads and of Recipe are passed through):
 
 1. Fetch: the channel's release into `/var/cache/recupdate/<serial>/`, everything
    downloaded and verified before any file changes. If its serial is not above the
-   installed one, `apply` ends with "up to date" (`done` with `restart_needed: false`).
+   installed one and that release is complete, `apply` ends with "up to date" (`done` with `restart_needed: false`).
 2. Write the intent record `/var/lib/recupdate/applying.json` (atomically):
    `{"schema":1,"version","serial","folder","step":"apply-release"|"boot"}`.
 3. `recipe --system apply-release <folder>` (Recipe targets `/` on a mutable system). The
@@ -155,7 +177,7 @@ lines of the downloads and of Recipe are passed through):
      title <NAME> <version>
      linux /<ID>-<serial>/vmlinuz
      initrd /<ID>-<serial>/initramfs.img
-     options <the booted entry's options, unchanged: root=PARTUUID=… ro rootwait panic=10 …>
+     options <the booted entry's options, unchanged: root=PARTUUID=… ro rootwait panic=10 quiet loglevel=3 …>
      ```
    - the default: `loader/loader.conf`'s `default <ID>-<serial>.conf`, then the firmware's
      `LoaderEntryDefault`; a leftover `LoaderEntryOneShot` is cleared;
@@ -168,7 +190,7 @@ lines of the downloads and of Recipe are passed through):
 
 Before it writes the update record, `apply` looks up `recipe` on `PATH` and runs the absolute
 path it finds; step 3 names that path. A run whose remaining step is the boot (a resume after
-Recipe finished) does not need `recipe`, unless its fetched files are gone or its cached
+Recipe finished, also when it was cut off before the record said so) does not need `recipe`, unless its fetched files are gone or its cached
 `release.json` is damaged or names another serial; then it falls back to step 3 and needs it
 again. A missing `recipe` fails with nothing changed on the system; a fallback may already have
 downloaded into the cache.
@@ -185,13 +207,13 @@ missing fails before anything changes.
 | --- | --- | --- |
 | 1 Fetch | Nothing changed (partial downloads stay in the cache). | `recupdate apply` again; downloads resume. |
 | 2 Intent record | Nothing changed. | `recupdate apply` again. |
-| 3 Recipe | The intent record (`step: apply-release`); Recipe's own record of its part. The system may be partly updated. | `recupdate apply` again: it runs Recipe again on the same folder (Recipe resumes its part), then step 4. |
+| 3 Recipe | The intent record (`step: apply-release`); Recipe's own record of its part. The system may be partly updated. | `recupdate apply` again: it checks the archives of the folder again and downloads a damaged one once more, runs Recipe on the same folder (Recipe resumes its part), then step 4. |
 | 4 Boot | The intent record (`step: boot`). The release is applied to `/`; the previous entry stays the default. Files this step wrote are removed again; if the firmware variable could not be set, `loader.conf` is put back. | `recupdate apply` again: it runs step 4 only. |
 | 5 | The new entry is the default; only the record removal failed. | `recupdate apply` again finishes. |
 
 If the cached folder of an interrupted apply is gone or no longer verifies, `apply`
-downloads the channel's release (never below the installed serial) and continues with it
-from step 3.
+downloads the channel's release (newer than the installed one, or the same one while it is not
+complete) and continues with it from step 3.
 
 ## Files
 

@@ -283,6 +283,91 @@ pub fn load_channel(need: crate::trust::Need) -> Result<Verified> {
     })
 }
 
+/// What Recipe says of the installed release (`recipe --system release-state`).
+#[derive(Deserialize)]
+pub struct State {
+    /// The packages still of an earlier release: the base is this release's, they are not.
+    pub unfinished: Vec<String>,
+    /// Nothing of the release is left to install.
+    pub complete: bool,
+    schema_version: u32,
+    serial: Option<u64>,
+}
+
+/// How much of the installed release the booted root holds. A Recipe that cannot say counts as
+/// "complete", with a line on stderr: what needs the answer then works as without it.
+pub fn state(installed: &Installed) -> State {
+    read_state(installed).unwrap_or_else(|error| {
+        eprintln!(
+            "recupdate: whether {} is installed as a whole is not known: {error:#}",
+            installed.version
+        );
+        State {
+            unfinished: Vec::new(),
+            complete: true,
+            schema_version: 1,
+            serial: None,
+        }
+    })
+}
+
+fn read_state(installed: &Installed) -> Result<State> {
+    let recipe = crate::util::which("recipe").context("'recipe' is not on PATH")?;
+    let output = std::process::Command::new(&recipe)
+        .args(["--system", "release-state", "--json"])
+        .output()
+        .with_context(|| format!("running {}", recipe.display()))?;
+    ensure!(
+        output.status.success(),
+        "{} --system release-state --json failed ({}): {}",
+        recipe.display(),
+        output.status,
+        String::from_utf8_lossy(&output.stderr).trim()
+    );
+    let state: State = serde_json::from_slice(&output.stdout)
+        .context("recipe --system release-state --json printed no state this recupdate reads")?;
+    ensure!(
+        state.schema_version == 1 && state.serial == Some(installed.serial),
+        "recipe --system release-state speaks of another release or schema"
+    );
+    Ok(state)
+}
+
+/// The release to install next: the channel's. While the installed one is only partly
+/// installed and the channel cannot be reached, it is the installed one from the folder an
+/// earlier `fetch` left, verified against the keys again, so that finishing it needs no
+/// channel. A channel that was reached and refused stays refused.
+pub fn load_next(
+    need: crate::trust::Need,
+    installed: &Installed,
+    state: &State,
+) -> Result<Verified> {
+    load_channel(need).or_else(|error| {
+        if state.unfinished.is_empty() || is_rejected(&error) {
+            return Err(error);
+        }
+        let dir = crate::fetch::cache_dir().join(installed.serial.to_string());
+        let fetched = load_fetched(&dir).and_then(|fetched| {
+            ensure!(
+                fetched.manifest.serial == installed.serial,
+                "{} holds another release",
+                dir.display()
+            );
+            Ok(fetched)
+        });
+        match fetched {
+            Ok(fetched) => {
+                eprintln!(
+                    "recupdate: {error:#}; going on with {}, which was downloaded before",
+                    fetched.manifest.version
+                );
+                Ok(fetched)
+            }
+            Err(_) => Err(error),
+        }
+    })
+}
+
 /// The base address of one release's own assets: `RECUPDATE_RELEASE_BASE_URL` (a local test
 /// channel), else the GitHub release `<os>-<serial>` of LevitateOS/releases. Always ends in `/`.
 pub fn release_base_url(os_id: &str, serial: u64) -> String {
@@ -323,8 +408,12 @@ pub fn load_medium_release(from: Option<&Path>) -> Result<Verified> {
         Some(dir) => {
             let read = |name: &str| -> Result<(Vec<u8>, String)> {
                 let path = dir.join(name);
-                let meta = fs::metadata(&path)
-                    .with_context(|| format!("cannot read {} (the folder must hold {name})", path.display()))?;
+                let meta = fs::metadata(&path).with_context(|| {
+                    format!(
+                        "cannot read {} (the folder must hold {name})",
+                        path.display()
+                    )
+                })?;
                 ensure!(
                     meta.is_file() && meta.len() <= CHANNEL_FILE_LIMIT,
                     "{} is not a file of at most {CHANNEL_FILE_LIMIT} bytes",
@@ -397,6 +486,10 @@ fn verify(
 /// trusted keys (an interrupted `apply` resumes from such a folder). No serial check: by then Recipe
 /// may already have written this release as the installed one.
 pub fn verify_fetched(dir: &Path) -> Result<Manifest> {
+    load_fetched(dir).map(|fetched| fetched.manifest)
+}
+
+pub fn load_fetched(dir: &Path) -> Result<Verified> {
     let os = os_release()?;
     // A resume needs no network: the floor and the remembered list decide.
     let trust = crate::trust::load(crate::trust::Need::Offline)?;
@@ -414,5 +507,14 @@ pub fn verify_fetched(dir: &Path) -> Result<Manifest> {
         &sig_path.display().to_string(),
     )?;
     eprintln!("recupdate: {}", trust.list_line());
-    Ok(manifest)
+    Ok(Verified {
+        plain_http: false,
+        manifest,
+        bytes,
+        sig: sig_text,
+        revocations: trust.revocations(),
+        list_date: trust.list_date.clone(),
+        revocation_notes: trust.notes.clone(),
+        freshness: None,
+    })
 }

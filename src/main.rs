@@ -46,7 +46,8 @@ enum Cmd {
         #[arg(long)]
         json: bool,
         /// Fetch the release even when it is the installed one (by default a
-        /// release at or below the installed serial is refused).
+        /// release at or below the installed serial is refused, except the
+        /// installed one while it is only partly installed).
         #[arg(long)]
         reinstall: bool,
     },
@@ -81,7 +82,8 @@ enum Cmd {
         #[arg(long)]
         json: bool,
         /// Apply the release even when it is the installed one (by default a
-        /// release at or below the installed serial is refused).
+        /// release at or below the installed serial is refused, except the
+        /// installed one while it is only partly installed).
         #[arg(long)]
         reinstall: bool,
         /// Accept a release initramfs without the unlock step on an encrypted

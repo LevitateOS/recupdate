@@ -92,15 +92,10 @@ pub fn sha256_file(path: &Path) -> Result<String> {
 }
 
 /// Download `url` to `part`, resuming with a Range request when `part` exists. The file ends at
-/// exactly `size` bytes. `progress(done)` is called as bytes arrive.
-pub fn download(url: &str, part: &Path, size: u64, progress: &mut dyn FnMut(u64)) -> Result<()> {
-    download_hashed(url, part, size, progress).map(|_| ())
-}
-
-/// [`download`], returning the SHA-256 of the complete file (the resume
-/// prefix hashed from disk, the rest while it arrives), so callers need
-/// not read the file back to verify it.
-pub fn download_hashed(
+/// exactly `size` bytes. `progress(done)` is called as bytes arrive. Returns the SHA-256 of
+/// the complete file (the resume prefix hashed from disk, the rest while it arrives), so
+/// callers need not read the file back to verify it.
+pub fn download(
     url: &str,
     part: &Path,
     size: u64,
@@ -129,7 +124,7 @@ pub fn download_hashed(
         Err(ureq::Error::Status(416, _)) if have > 0 => {
             // The partial file does not fit what the server has; start over.
             fs::remove_file(part)?;
-            return download_hashed(url, part, size, progress);
+            return download(url, part, size, progress);
         }
         Err(e) => return Err(describe(e, url)),
     };

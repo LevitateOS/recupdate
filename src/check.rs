@@ -17,8 +17,9 @@ pub fn report() -> Result<Value> {
     // `check` runs unprivileged: an unreadable settings file counts as on (it only gates
     // `notice`, which runs as root and reports the fault).
     let automatic = crate::release::automatic_check(true)?;
-    let channel = crate::release::load_channel(crate::trust::Need::BestEffort)?;
-    Ok(build_report(&os, &installed, &channel, automatic))
+    let state = crate::release::state(&installed);
+    let channel = crate::release::load_next(crate::trust::Need::BestEffort, &installed, &state)?;
+    Ok(build_report(&os, &installed, &state, &channel, automatic))
 }
 
 /// How the declared support end (`SUPPORT_END`) stands today: `"ok"`, `"ending"`
@@ -33,8 +34,8 @@ fn support_state(os: &crate::release::OsRelease) -> Option<&'static str> {
     if parts.next().is_some() || !(1..=12).contains(&month) || !(1..=31).contains(&day) {
         return None;
     }
-    let left = crate::util::days_from_civil(year, month, day)
-        - crate::util::now_secs().div_euclid(86_400);
+    let left =
+        crate::util::days_from_civil(year, month, day) - crate::util::now_secs().div_euclid(86_400);
     Some(if left < 0 {
         "ended"
     } else if left <= 30 {
@@ -44,11 +45,48 @@ fn support_state(os: &crate::release::OsRelease) -> Option<&'static str> {
     })
 }
 
-/// The report of section 10 from the three things a check reads, and whether the automatic
+/// An apply that began changing the system and did not finish (`recupdate apply` finishes it).
+/// An unreadable record counts as one: apply reports what is wrong with it.
+fn interrupted() -> Value {
+    match crate::apply::read_intent() {
+        Ok(Some(intent)) => json!({ "version": intent.version, "serial": intent.serial }),
+        Ok(None) => Value::Null,
+        Err(_) => json!({ "version": "", "serial": 0 }),
+    }
+}
+
+/// `available` for the installed release while it is only partly installed: installing it once
+/// more finishes it. `unfinished` names the packages left, and only what is not in the download
+/// folder any more is downloaded again.
+fn unfinished(m: &crate::release::Manifest, state: &crate::release::State) -> Value {
+    let dir = crate::fetch::cache_dir().join(m.serial.to_string());
+    let missing = [
+        ("base.tar.zst", &m.base),
+        ("boot.tar.zst", &m.boot),
+        ("recipes.tar.zst", &m.recipes),
+    ]
+    .iter()
+    .filter(|(name, archive)| {
+        !std::fs::metadata(dir.join(name)).is_ok_and(|file| file.len() == archive.size)
+    })
+    .map(|(_, archive)| archive.size)
+    .sum::<u64>();
+    json!({
+        "version": m.version,
+        "serial": m.serial,
+        "date": m.date,
+        "notes": m.notes,
+        "download_bytes": missing,
+        "unfinished": state.unfinished,
+    })
+}
+
+/// The report of section 10 from the four things a check reads, and whether the automatic
 /// check is on.
 fn build_report(
     os: &crate::release::OsRelease,
     installed: &crate::release::Installed,
+    state: &crate::release::State,
     channel: &crate::release::Verified,
     automatic: bool,
 ) -> Value {
@@ -60,23 +98,19 @@ fn build_report(
             "date": m.date,
             "notes": m.notes,
             "download_bytes": m.download_bytes(),
+            "unfinished": [],
         })
+    } else if !state.unfinished.is_empty() {
+        unfinished(m, state)
     } else {
         Value::Null
-    };
-    // An apply that began changing the system and did not finish (`recupdate apply` finishes
-    // it). An unreadable record counts as one: apply reports what is wrong with it.
-    let interrupted = match crate::apply::read_intent() {
-        Ok(Some(intent)) => json!({ "version": intent.version, "serial": intent.serial }),
-        Ok(None) => Value::Null,
-        Err(_) => json!({ "version": "", "serial": 0 }),
     };
     json!({
         "schema": 1,
         "os": os.id,
         "installed": { "version": installed.version, "serial": installed.serial },
         "available": available,
-        "interrupted": interrupted,
+        "interrupted": interrupted(),
         "automatic": automatic,
         "support_end": os.support_end,
         "support_state": support_state(os),
@@ -85,6 +119,53 @@ fn build_report(
         "revocations": channel.revocations,
         "revocation_list": { "date": channel.list_date, "notes": channel.revocation_notes },
     })
+}
+
+/// Bring the kept report up to date with what this computer itself knows, without the network:
+/// which release is installed, whether it is complete, and whether an apply was cut off. A
+/// newer release the last check found stays. Without a kept report one is made only to say that
+/// the installed release is not complete.
+pub fn refresh(installed: &crate::release::Installed, state: &crate::release::State) -> Result<()> {
+    let path = state_dir().join("available.json");
+    let kept = std::fs::read(&path)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+        .filter(Value::is_object);
+    let mut report = match kept {
+        Some(report) => report,
+        None if state.unfinished.is_empty() || path.exists() => return Ok(()),
+        None => json!({
+            "schema": 1,
+            "os": installed.os,
+            "automatic": crate::release::automatic_check(true)?,
+            "checked_at": crate::util::now_rfc3339(),
+        }),
+    };
+    let newer = report["available"]["serial"]
+        .as_u64()
+        .is_some_and(|serial| serial > installed.serial);
+    if !newer {
+        let dir = crate::fetch::cache_dir().join(installed.serial.to_string());
+        report["available"] = if state.unfinished.is_empty() {
+            Value::Null
+        } else if let Ok(m) = crate::release::verify_fetched(&dir) {
+            unfinished(&m, state)
+        } else {
+            json!({
+                "version": installed.version,
+                "serial": installed.serial,
+                "date": null,
+                "notes": null,
+                "download_bytes": 0,
+                "unfinished": state.unfinished,
+            })
+        };
+    }
+    report["installed"] = json!({ "version": installed.version, "serial": installed.serial });
+    report["interrupted"] = interrupted();
+    let mut text = serde_json::to_string(&report)?;
+    text.push('\n');
+    crate::util::write_atomic(&path, text.as_bytes(), 0o644)
 }
 
 /// The report of a channel that downloaded and was refused: no `available`, and the one-line
@@ -147,7 +228,11 @@ pub fn check(json: bool) -> Result<()> {
                 report["revocation_list"]["date"].as_str().unwrap_or("")
             );
         }
-        for note in report["revocation_list"]["notes"].as_array().into_iter().flatten() {
+        for note in report["revocation_list"]["notes"]
+            .as_array()
+            .into_iter()
+            .flatten()
+        {
             eprintln!("recupdate: {}", note.as_str().unwrap_or(""));
         }
         let installed = &report["installed"];
@@ -159,6 +244,19 @@ pub fn check(json: bool) -> Result<()> {
             );
         }
         match report["available"].as_object() {
+            Some(a) if a["serial"] == installed["serial"] => println!(
+                "{} {} is partly installed; these still have to be updated: {}. Run `{}` as root to finish it",
+                report["os"].as_str().unwrap_or(""),
+                a["version"].as_str().unwrap_or(""),
+                a["unfinished"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_str)
+                    .collect::<Vec<_>>()
+                    .join(", "),
+                if crate::boot::ab_fact().ok().flatten().is_some() { "recab update" } else { "recupdate apply" }
+            ),
             Some(a) => println!(
                 "{} {} is available (installed: {}); download {} MiB",
                 report["os"].as_str().unwrap_or(""),
@@ -238,8 +336,9 @@ pub fn notice() -> Result<()> {
             return Err(error);
         }
     };
-    let report = match release::load_channel(crate::trust::Need::BestEffort) {
-        Ok(channel) => build_report(&os, &installed, &channel, automatic),
+    let state = release::state(&installed);
+    let report = match release::load_next(crate::trust::Need::BestEffort, &installed, &state) {
+        Ok(channel) => build_report(&os, &installed, &state, &channel, automatic),
         Err(error) => {
             if error.downcast_ref::<KeyFileFault>().is_some() {
                 return Err(error);

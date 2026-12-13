@@ -7,12 +7,16 @@
 //! base runs. So the new base checks itself on its first boot.
 //!
 //! The job runs at every boot (a systemd unit enabled by a link under `/usr/lib`, an OpenRC
-//! script in the `default` runlevel) and does nothing unless the serial of the installed release
-//! (`/usr/lib/levitate/release.json`) differs from [`CHECKED_SERIAL`]. It then runs
+//! script in the `default` runlevel) and does nothing when the serial of the installed release
+//! (`/usr/lib/levitate/release.json`) is [`CHECKED_SERIAL`] and the release is complete in this
+//! root (`recipe --system release-state`). It first brings the kept
+//! report of the last check up to date (`check::refresh`), so that the first login after an
+//! update that left packages of the earlier release says so, and then runs
 //! `recipe --system check-libraries --json`, which reads files and runs nothing, and writes
 //! [`AFTER_UPDATE`]: one entry per package whose programs need a library the root no longer has,
-//! with the way forward Recipe gives. The serial is recorded only when the check ran, so a check
-//! that could not run is tried again at the next boot. The job never fails the boot: every
+//! with the way forward Recipe gives. The serial is recorded only when the check ran and the
+//! release is complete, so a check that could not run is tried again at the next boot, and one
+//! of a partly installed release is made again until that is finished. The job never fails the boot: every
 //! problem is written into the file and printed, and it exits 0.
 //!
 //! `recupdate notify-user` shows one notice per entry (`notify::after_update`).
@@ -89,16 +93,27 @@ pub fn run() -> Result<()> {
     Ok(())
 }
 
-fn check() -> Result<()> {
-    let installed = crate::release::installed()?;
-    let dir = crate::check::state_dir();
-    let checked = dir.join(CHECKED_SERIAL);
-    if fs::read_to_string(&checked)
+/// Whether the release of this serial is complete and its check ran ([`CHECKED_SERIAL`]).
+pub fn is_checked(serial: u64) -> bool {
+    fs::read_to_string(crate::check::state_dir().join(CHECKED_SERIAL))
         .ok()
         .and_then(|text| text.trim().parse::<u64>().ok())
-        == Some(installed.serial)
-    {
+        == Some(serial)
+}
+
+fn check() -> Result<()> {
+    let installed = crate::release::installed()?;
+    let state = crate::release::state(&installed);
+    let complete = state.unfinished.is_empty();
+    // The other root of an A/B pair can hold the same release and be complete while this one
+    // is not, and the state folder is theirs both.
+    if complete && is_checked(installed.serial) {
         return Ok(());
+    }
+    let dir = crate::check::state_dir();
+    let checked = dir.join(CHECKED_SERIAL);
+    if let Err(error) = crate::check::refresh(&installed, &state) {
+        eprintln!("recupdate after-update: the kept report of the last check was not brought up to date: {error:#}");
     }
     let (entries, error) = match check_libraries() {
         Ok(entries) => (entries, None),
@@ -119,7 +134,11 @@ fn check() -> Result<()> {
     if let Some(error) = &report.error {
         bail!("{error}; it runs again at the next boot");
     }
-    crate::util::write_atomic(&checked, format!("{}\n", report.serial).as_bytes(), 0o644)?;
+    if complete {
+        crate::util::write_atomic(&checked, format!("{}\n", report.serial).as_bytes(), 0o644)?;
+    } else if checked.exists() {
+        fs::remove_file(&checked).with_context(|| format!("removing {}", checked.display()))?;
+    }
     for entry in &report.entries {
         println!("{}", entry.message());
     }

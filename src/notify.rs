@@ -1,4 +1,5 @@
-//! `recupdate notify-user`: one desktop notification per new serial per user, one per new
+//! `recupdate notify-user`: one desktop notification per new serial per user, one when the
+//! installed release is only partly installed, one per new
 //! channel warning (a stale channel or a refused one), and one per program the after-update
 //! check of a new release found broken (`recupdate after-update`).
 
@@ -96,7 +97,12 @@ fn after_update() -> Result<()> {
         return Ok(());
     };
     // A report left from an earlier release (the check of this one has not run yet) is not shown.
-    if report.entries.is_empty() || report.serial != crate::release::installed()?.serial {
+    // Nor is one of a release that is only partly installed: finishing it installs the programs
+    // again, and the check is made again then.
+    if report.entries.is_empty()
+        || !crate::after_update::is_checked(report.serial)
+        || report.serial != crate::release::installed()?.serial
+    {
         return Ok(());
     }
     let memory = after_update_memory_file();
@@ -109,9 +115,15 @@ fn after_update() -> Result<()> {
     }
     let mut shown = 0;
     for entry in &report.entries {
-        match send(&format!("'{}' needs attention after the update", entry.package), &entry.message()) {
+        match send(
+            &format!("'{}' needs attention after the update", entry.package),
+            &entry.message(),
+        ) {
             Ok(()) => shown += 1,
-            Err(error) => eprintln!("recupdate: notify-user: the notice for '{}' was not shown: {error:#}", entry.package),
+            Err(error) => eprintln!(
+                "recupdate: notify-user: the notice for '{}' was not shown: {error:#}",
+                entry.package
+            ),
         }
     }
     // Nothing shown (no notification service in this session): the next session tries again.
@@ -130,51 +142,56 @@ pub fn run() -> Result<()> {
         eprintln!("recupdate: notify-user: the after-update notices were not shown: {error:#}");
     }
     let path = crate::check::state_dir().join("available.json");
-    let text = match fs::read_to_string(&path) {
-        Ok(t) => t,
-        Err(_) => return Ok(()), // no check has run yet
+    let report: serde_json::Value = match fs::read_to_string(&path) {
+        Ok(text) => serde_json::from_str(&text)
+            .with_context(|| format!("{} is not JSON", path.display()))?,
+        Err(_) => serde_json::Value::Null, // no check has run yet
     };
-    let report: serde_json::Value =
-        serde_json::from_str(&text).with_context(|| format!("{} is not JSON", path.display()))?;
     if let Err(error) = warn(&report) {
         eprintln!("recupdate: notify-user: the channel warning was not shown: {error:#}");
     }
-    let Some(available) = report["available"].as_object() else {
-        return Ok(());
-    };
-    let serial = available
-        .get("serial")
-        .and_then(|s| s.as_u64())
-        .context("available.json has no serial")?;
-    let version = available
-        .get("version")
-        .and_then(|s| s.as_str())
-        .unwrap_or("");
-
-    let memory = memory_file();
-    if fs::read_to_string(&memory)
-        .ok()
-        .and_then(|t| t.trim().parse::<u64>().ok())
-        == Some(serial)
-    {
-        return Ok(());
-    }
-
     let name = crate::release::os_release()
         .map(|o| o.name)
         .unwrap_or_else(|_| "The system".into());
-    let title = format!("{name} {version} is available");
     // The A/B marker decides, never whether /usr/bin/recab exists: every base carries it.
-    let body = if crate::boot::ab_fact().ok().flatten().is_some() {
-        "Open the Recab app to update."
+    let (app, command) = if crate::boot::ab_fact().ok().flatten().is_some() {
+        ("the Recab app", "recab update")
     } else {
-        "Open the updater to update."
+        ("the updater", "recupdate apply")
     };
-    send(&title, body)?;
+    let installed = crate::release::installed()?;
+    let newer = report["available"]["serial"]
+        .as_u64()
+        .filter(|serial| *serial > installed.serial);
+    let (seen, title, body) = if let Some(serial) = newer {
+        let version = report["available"]["version"].as_str().unwrap_or("");
+        (
+            serial.to_string(),
+            format!("{name} {version} is available"),
+            format!("Open {app} to update."),
+        )
+    } else if !crate::release::state(&installed).unfinished.is_empty() {
+        // Asked of Recipe here, not read from the report: the boot job that brings that up to
+        // date may still run when the first person logs in. A release this user was told of as
+        // new is told of again.
+        (
+            format!("{} unfinished", installed.serial),
+            format!("{name} {} is partly installed", installed.version),
+            format!("The system itself is updated; the desktop programs still have to be. Open {app} to finish the update, or run {command} as root."),
+        )
+    } else {
+        return Ok(());
+    };
+
+    let memory = memory_file();
+    if fs::read_to_string(&memory).is_ok_and(|text| text.trim() == seen) {
+        return Ok(());
+    }
+    send(&title, &body)?;
     if let Some(dir) = memory.parent() {
         fs::create_dir_all(dir)?;
     }
-    fs::write(&memory, format!("{serial}\n"))
+    fs::write(&memory, format!("{seen}\n"))
         .with_context(|| format!("writing {}", memory.display()))?;
     Ok(())
 }

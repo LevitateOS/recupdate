@@ -194,11 +194,14 @@ fn lock() -> Result<fs::File> {
 
 /// Download and verify the channel's release into the cache, with nested reporting.
 fn fetch(report: Report, channel: &crate::release::Verified) -> Result<PathBuf> {
-    let fetch_report = crate::fetch::Report {
+    with_fetch_report(report, |r| crate::fetch::into_cache(channel, r))
+}
+
+fn with_fetch_report<T>(report: Report, run: impl FnOnce(&crate::fetch::Report) -> T) -> T {
+    run(&crate::fetch::Report {
         step: &|_, text| report.sub(text),
         progress: &|done, total| report.progress(done, total),
-    };
-    crate::fetch::into_cache(channel, &fetch_report)
+    })
 }
 
 /// The `recipe` that applies a release, by the path found on `PATH`.
@@ -237,6 +240,7 @@ fn apply(report: Report, reinstall: bool, allow_initramfs_without_unlock: bool) 
         Some(intent) if intent.step == Step::Boot => None,
         _ => Some(recipe_path()?),
     };
+    let resuming = intent.is_some();
     let (manifest, folder, step): (Manifest, PathBuf, Step) = match intent {
         Some(intent) => {
             report.step(
@@ -246,15 +250,19 @@ fn apply(report: Report, reinstall: bool, allow_initramfs_without_unlock: bool) 
                     intent.version, intent.serial
                 ),
             );
-            match crate::release::verify_fetched(&intent.folder).and_then(|m| {
+            match crate::release::load_fetched(&intent.folder).and_then(|release| {
                 anyhow::ensure!(
-                    m.serial == intent.serial,
+                    release.manifest.serial == intent.serial,
                     "{} holds serial {}, the update record names {}",
                     intent.folder.display(),
-                    m.serial,
+                    release.manifest.serial,
                     intent.serial
                 );
-                Ok(m)
+                // What interrupted the update can have damaged the archives too.
+                with_fetch_report(report, |r| {
+                    crate::fetch::archives(&intent.folder, &release, r)
+                })?;
+                Ok(release.manifest)
             }) {
                 Ok(manifest) => (manifest, intent.folder, intent.step),
                 Err(error) => {
@@ -273,9 +281,10 @@ fn apply(report: Report, reinstall: bool, allow_initramfs_without_unlock: bool) 
                             )
                         })?;
                     // The fallback downloads the channel's release to finish the update: it
-                    // must still be newer than what is installed (the fresh path refuses
-                    // anything else). Without this, a channel that moved back to the
-                    // installed serial would resume "successfully" without changing anything.
+                    // must still be newer than what is installed, or the installed one while
+                    // that is not complete (the fresh path refuses anything else). Without this,
+                    // a channel that moved back to the installed serial would resume
+                    // "successfully" without changing anything.
                     let installed_now = crate::release::installed().map_err(|e| {
                         anyhow!(
                             "{e:#}; the interrupted update is still recorded in {}, run \
@@ -283,7 +292,10 @@ fn apply(report: Report, reinstall: bool, allow_initramfs_without_unlock: bool) 
                             intent_path().display()
                         )
                     })?;
-                    if channel.manifest.serial <= installed_now.serial && !reinstall {
+                    let unfinished = channel.manifest.serial == installed_now.serial
+                        && !crate::release::state(&installed_now).complete;
+                    if channel.manifest.serial <= installed_now.serial && !reinstall && !unfinished
+                    {
                         anyhow::bail!(
                             "the channel holds {} {} (serial {}), which is not newer than the installed release {} {} (serial {}); the interrupted update to {} (serial {}) is still recorded in {} (pass --reinstall to apply the installed release again)",
                             channel.manifest.os,
@@ -310,9 +322,11 @@ fn apply(report: Report, reinstall: bool, allow_initramfs_without_unlock: bool) 
         }
         None => {
             report.step(1, "Downloading and checking the release");
-            let channel =
-                crate::release::load_channel(crate::trust::Need::Required).map_err(unchanged)?;
             let installed = crate::release::installed().map_err(unchanged)?;
+            let state = crate::release::state(&installed);
+            let channel =
+                crate::release::load_next(crate::trust::Need::Required, &installed, &state)
+                    .map_err(unchanged)?;
             report.stale(&channel);
             let m = &channel.manifest;
             anyhow::ensure!(
@@ -324,7 +338,7 @@ fn apply(report: Report, reinstall: bool, allow_initramfs_without_unlock: bool) 
                 installed.os,
                 installed.serial,
             );
-            if m.serial == installed.serial && !reinstall {
+            if m.serial == installed.serial && !reinstall && state.unfinished.is_empty() {
                 report.done(
                     false,
                     &installed.version,
@@ -341,6 +355,20 @@ fn apply(report: Report, reinstall: bool, allow_initramfs_without_unlock: bool) 
         }
     };
 
+    // Recipe can have finished its part just before the interruption, and then refuses the
+    // release as installed: only the boot step is left.
+    let resumed = resuming && step == Step::ApplyRelease && !reinstall;
+    let step = match crate::release::installed() {
+        Ok(installed)
+            if resumed
+                && installed.serial == manifest.serial
+                && crate::release::state(&installed).complete =>
+        {
+            recipe = None;
+            Step::Boot
+        }
+        _ => step,
+    };
     // A boot-only resume whose files were gone moved back to step 3: it needs Recipe now.
     if step == Step::ApplyRelease && recipe.is_none() {
         recipe = Some(recipe_path()?);
@@ -392,14 +420,26 @@ boot entry. The update is recorded in {}: run `recupdate apply` again to install
 
     report.step(5, "Removing the update record");
     clear_intent()?;
+    // The kept report says what was installed before; the apps and the login notice read it.
+    if let Err(error) = crate::release::installed()
+        .and_then(|now| crate::check::refresh(&now, &crate::release::state(&now)))
+    {
+        eprintln!("recupdate: warning: the kept report of the last check was not brought up to date: {error:#}");
+    }
+    let boot = match &installed.previous {
+        Some(previous) => format!(
+            "the boot entry {} is the default, and '{previous}' stays in the boot menu as the previous kernel.",
+            installed.entry
+        ),
+        None => format!("the boot entry {} stays as it is.", installed.entry),
+    };
     report.done(
         true,
         &manifest.version,
         manifest.serial,
         &format!(
-            "{} {} (serial {}) is installed. Restart to use it: the boot entry {} is the default, \
-and '{}' stays in the boot menu as the previous kernel.",
-            manifest.os, manifest.version, manifest.serial, installed.entry, installed.previous
+            "{} {} (serial {}) is installed. Restart to use it: {boot}",
+            manifest.os, manifest.version, manifest.serial
         ),
     );
     Ok(())
