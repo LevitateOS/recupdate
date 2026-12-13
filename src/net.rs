@@ -8,11 +8,19 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 fn agent() -> ureq::Agent {
-    ureq::AgentBuilder::new()
-        .timeout_connect(Duration::from_secs(30))
-        .timeout_read(Duration::from_secs(60))
-        .user_agent("recupdate")
-        .build()
+    // One agent for the process: its connection pool is shared, so the
+    // small fetches of a check (channel, signature, revocation list)
+    // reuse connections instead of a fresh TLS session each.
+    static AGENT: std::sync::OnceLock<ureq::Agent> = std::sync::OnceLock::new();
+    AGENT
+        .get_or_init(|| {
+            ureq::AgentBuilder::new()
+                .timeout_connect(Duration::from_secs(30))
+                .timeout_read(Duration::from_secs(60))
+                .user_agent("recupdate")
+                .build()
+        })
+        .clone()
 }
 
 /// A download that did not happen: the server answered an error status, or could not be
@@ -86,6 +94,18 @@ pub fn sha256_file(path: &Path) -> Result<String> {
 /// Download `url` to `part`, resuming with a Range request when `part` exists. The file ends at
 /// exactly `size` bytes. `progress(done)` is called as bytes arrive.
 pub fn download(url: &str, part: &Path, size: u64, progress: &mut dyn FnMut(u64)) -> Result<()> {
+    download_hashed(url, part, size, progress).map(|_| ())
+}
+
+/// [`download`], returning the SHA-256 of the complete file (the resume
+/// prefix hashed from disk, the rest while it arrives), so callers need
+/// not read the file back to verify it.
+pub fn download_hashed(
+    url: &str,
+    part: &Path,
+    size: u64,
+    progress: &mut dyn FnMut(u64),
+) -> Result<String> {
     let mut have = fs::metadata(part).map(|m| m.len()).unwrap_or(0);
     if have > size {
         fs::remove_file(part)?;
@@ -93,7 +113,11 @@ pub fn download(url: &str, part: &Path, size: u64, progress: &mut dyn FnMut(u64)
     }
     if have == size {
         progress(size);
-        return Ok(());
+        return if size == 0 {
+            Ok(crate::util::hex(&Sha256::new().finalize()))
+        } else {
+            sha256_file(part)
+        };
     }
     let agent = agent();
     let mut request = agent.get(url);
@@ -105,7 +129,7 @@ pub fn download(url: &str, part: &Path, size: u64, progress: &mut dyn FnMut(u64)
         Err(ureq::Error::Status(416, _)) if have > 0 => {
             // The partial file does not fit what the server has; start over.
             fs::remove_file(part)?;
-            return download(url, part, size, progress);
+            return download_hashed(url, part, size, progress);
         }
         Err(e) => return Err(describe(e, url)),
     };
@@ -116,6 +140,13 @@ pub fn download(url: &str, part: &Path, size: u64, progress: &mut dyn FnMut(u64)
         have = 0;
         fs::File::create(part)?
     };
+    // Hash the resumed prefix from disk, then the arriving bytes, so the
+    // caller gets the whole-file digest without re-reading the file.
+    let mut hasher = Sha256::new();
+    if resumed && have > 0 {
+        let mut existing = fs::File::open(part)?;
+        std::io::copy(&mut existing, &mut hasher)?;
+    }
     let mut reader = response.into_reader().take(size - have + 1);
     let mut done = have;
     let mut buf = vec![0u8; 256 * 1024];
@@ -134,6 +165,7 @@ pub fn download(url: &str, part: &Path, size: u64, progress: &mut dyn FnMut(u64)
             bail!("{url} sent more than the {size} bytes the manifest names");
         }
         file.write_all(&buf[..n])?;
+        hasher.update(&buf[..n]);
         if last.elapsed() >= Duration::from_millis(250) {
             progress(done);
             last = Instant::now();
@@ -145,5 +177,5 @@ pub fn download(url: &str, part: &Path, size: u64, progress: &mut dyn FnMut(u64)
         done == size,
         "{url} ended after {done} of {size} bytes; run fetch again to resume"
     );
-    Ok(())
+    Ok(crate::util::hex(&hasher.finalize()))
 }
