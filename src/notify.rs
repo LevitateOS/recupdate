@@ -46,6 +46,23 @@ fn warn(report: &serde_json::Value) -> Result<()> {
                 .unwrap_or(reason)
                 .to_owned(),
         )
+    } else if let Some(state) = report["support_state"]
+        .as_str()
+        .filter(|state| *state == "ending" || *state == "ended")
+    {
+        let end = report["support_end"].as_str().unwrap_or("");
+        (
+            format!("support: {state}:{end}"),
+            if state == "ending" {
+                "Support for this release line is ending".to_owned()
+            } else {
+                "Support for this release line has ended".to_owned()
+            },
+            format!(
+                "Support for this release line {} on {end}. Update to the latest release to stay supported.",
+                if state == "ending" { "ends" } else { "ended" }
+            ),
+        )
     } else {
         return Ok(());
     };

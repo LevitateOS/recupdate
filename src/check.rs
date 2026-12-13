@@ -21,6 +21,29 @@ pub fn report() -> Result<Value> {
     Ok(build_report(&os, &installed, &channel, automatic))
 }
 
+/// How the declared support end (`SUPPORT_END`) stands today: `"ok"`, `"ending"`
+/// (30 days or less left) or `"ended"`; `None` when the variant declares none
+/// or the date is not `YYYY-MM-DD`. The policy is in docs/support-policy.md.
+fn support_state(os: &crate::release::OsRelease) -> Option<&'static str> {
+    let end = os.support_end.as_deref()?;
+    let mut parts = end.split('-');
+    let year: i64 = parts.next()?.parse().ok()?;
+    let month: i64 = parts.next()?.parse().ok()?;
+    let day: i64 = parts.next()?.parse().ok()?;
+    if parts.next().is_some() || !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+        return None;
+    }
+    let left = crate::util::days_from_civil(year, month, day)
+        - crate::util::now_secs().div_euclid(86_400);
+    Some(if left < 0 {
+        "ended"
+    } else if left <= 30 {
+        "ending"
+    } else {
+        "ok"
+    })
+}
+
 /// The report of section 10 from the three things a check reads, and whether the automatic
 /// check is on.
 fn build_report(
@@ -55,6 +78,8 @@ fn build_report(
         "available": available,
         "interrupted": interrupted,
         "automatic": automatic,
+        "support_end": os.support_end,
+        "support_state": support_state(os),
         "checked_at": crate::util::now_rfc3339(),
         "channel": channel.freshness.as_ref().map(|f| f.to_json()),
         "revocations": channel.revocations,
@@ -78,6 +103,8 @@ fn rejected_report(
         "available": null,
         "interrupted": null,
         "automatic": automatic,
+        "support_end": os.support_end,
+        "support_state": support_state(os),
         "checked_at": crate::util::now_rfc3339(),
         "channel": { "error": line },
         "revocations": "unchecked",
@@ -102,6 +129,17 @@ pub fn check(json: bool) -> Result<()> {
         }
         if let Some(message) = stale_message(&report) {
             println!("{message}");
+        }
+        match report["support_state"].as_str() {
+            Some("ending") => println!(
+                "Support for this release line ends on {}; update to the latest release to stay supported.",
+                report["support_end"].as_str().unwrap_or("")
+            ),
+            Some("ended") => println!(
+                "Support for this release line ended on {}; update to the latest release to stay supported.",
+                report["support_end"].as_str().unwrap_or("")
+            ),
+            _ => {}
         }
         if report["revocations"] == "unchecked" {
             println!(

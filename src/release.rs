@@ -158,6 +158,9 @@ pub struct Verified {
 pub struct OsRelease {
     pub id: String,
     pub name: String,
+    /// The support end of this release line (`SUPPORT_END`, `YYYY-MM-DD`),
+    /// when the variant declares one.
+    pub support_end: Option<String>,
 }
 
 pub fn os_release() -> Result<OsRelease> {
@@ -177,7 +180,12 @@ pub fn os_release() -> Result<OsRelease> {
     };
     let id = field("ID").context("os-release has no ID")?;
     let name = field("NAME").unwrap_or_else(|| id.clone());
-    Ok(OsRelease { id, name })
+    let support_end = field("SUPPORT_END").filter(|v| !v.is_empty());
+    Ok(OsRelease {
+        id,
+        name,
+        support_end,
+    })
 }
 
 pub struct Installed {
