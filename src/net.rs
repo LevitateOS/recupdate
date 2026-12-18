@@ -76,6 +76,62 @@ pub fn get_bounded(url: &str, limit: u64) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
+/// Open an HTTP GET response body as a streaming reader.
+pub fn open_stream(url: &str) -> Result<Box<dyn Read + Send + Sync>> {
+    let response = agent().get(url).call().map_err(|e| describe(e, url))?;
+    Ok(response.into_reader())
+}
+
+/// A `Read` adapter that hashes every byte passing through it with SHA-256
+/// and tracks total bytes read, optionally bounding reads to `max_bytes`.
+pub struct TeeSha256<R> {
+    inner: R,
+    hasher: Sha256,
+    bytes: u64,
+    max_bytes: Option<u64>,
+}
+
+impl<R: Read> TeeSha256<R> {
+    pub fn new(inner: R, max_bytes: Option<u64>) -> Self {
+        Self {
+            inner,
+            hasher: Sha256::new(),
+            bytes: 0,
+            max_bytes,
+        }
+    }
+
+    /// Drain any unread trailing bytes from `inner` and return `(sha256_hex, total_bytes)`.
+    pub fn drain_and_finish(mut self) -> std::io::Result<(String, u64)> {
+        let mut buf = [0u8; 64 * 1024];
+        loop {
+            let n = self.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+        }
+        Ok((crate::util::hex(&self.hasher.finalize()), self.bytes))
+    }
+}
+
+impl<R: Read> Read for TeeSha256<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let n = self.inner.read(buf)?;
+        if n > 0 {
+            self.bytes = self.bytes.saturating_add(n as u64);
+            if let Some(limit) = self.max_bytes {
+                if self.bytes > limit {
+                    return Err(std::io::Error::other(format!(
+                        "stream exceeded the {limit} byte limit"
+                    )));
+                }
+            }
+            self.hasher.update(&buf[..n]);
+        }
+        Ok(n)
+    }
+}
+
 /// SHA-256 of a file, as lowercase hex.
 pub fn sha256_file(path: &Path) -> Result<String> {
     let mut file = fs::File::open(path).with_context(|| format!("opening {}", path.display()))?;

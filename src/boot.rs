@@ -557,12 +557,6 @@ impl Drop for BootFiles {
 fn unpack(folder: &Path, manifest: &Manifest) -> Result<BootFiles> {
     let archive = folder.join("boot.tar.zst");
     let want = manifest.boot.sha256.to_ascii_lowercase();
-    let got = crate::net::sha256_file(&archive)?;
-    ensure!(
-        got == want,
-        "{} has SHA-256 {got}, but release.json says {want}",
-        archive.display()
-    );
 
     let files = BootFiles {
         dir: PathBuf::from(BOOT_FILES_DIR),
@@ -574,10 +568,11 @@ fn unpack(folder: &Path, manifest: &Manifest) -> Result<BootFiles> {
         _ => {}
     }
     fs::create_dir_all(&files.dir).with_context(|| format!("creating {}", files.dir.display()))?;
-    let decoder = zstd::stream::read::Decoder::new(
-        fs::File::open(&archive).with_context(|| format!("opening {}", archive.display()))?,
-    )
-    .with_context(|| format!("reading {}", archive.display()))?;
+    let file = fs::File::open(&archive).with_context(|| format!("opening {}", archive.display()))?;
+    let tee = crate::net::TeeSha256::new(file, None);
+    let decoder =
+        zstd::stream::read::Decoder::with_buffer(std::io::BufReader::with_capacity(256 * 1024, tee))
+            .with_context(|| format!("reading {}", archive.display()))?;
     let mut tar = tar::Archive::new(decoder);
     let mut found: Vec<String> = Vec::new();
     for entry in tar
@@ -605,9 +600,21 @@ fn unpack(folder: &Path, manifest: &Manifest) -> Result<BootFiles> {
             fs::File::create(&dest).with_context(|| format!("creating {}", dest.display()))?;
         std::io::copy(&mut entry, &mut out)
             .with_context(|| format!("unpacking {name} from {}", archive.display()))?;
-        out.sync_all()?;
         found.push(name.to_string());
     }
+    // Verify SHA-256 of the entire compressed stream before returning; if it
+    // mismatches, `files` drops and removes the unpacked tmpfs directory.
+    let (got, _) = tar
+        .into_inner()
+        .finish()
+        .into_inner()
+        .drain_and_finish()
+        .with_context(|| format!("hashing {}", archive.display()))?;
+    ensure!(
+        got == want,
+        "{} has SHA-256 {got}, but release.json says {want}",
+        archive.display()
+    );
     for name in [KERNEL_FILE, INITRD_FILE] {
         ensure!(
             found.iter().any(|f| f == name),

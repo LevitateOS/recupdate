@@ -7,17 +7,29 @@
 
 use anyhow::{bail, ensure, Context, Result};
 use serde_json::json;
+use std::collections::HashSet;
 use std::fs;
-use std::io::{BufReader, Write};
+use std::io::{self, BufReader, Read, Write};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 use crate::fetch::{get_archive, Report};
+use crate::net::TeeSha256;
 use crate::release::Part;
 
 /// Recipe's offline package cache on the medium: mirrors `install_tools::RECIPE_CACHE_DIR`
 /// (tools/recstrap/src/lib.rs), which recupdate does not depend on. Keep the two equal.
 pub const DEFAULT_RECIPE_CACHE_DIR: &str = "/usr/share/recipe/cache";
+
+/// Maximum number of parts fetched and unpacked concurrently.
+const MAX_CONCURRENT_PARTS: usize = 3;
+/// Buffer size for tar entry copies (256 KiB).
+const COPY_BUF_SIZE: usize = 256 * 1024;
+/// Buffer size for compressed stream reading (512 KiB).
+const STREAM_BUF_SIZE: usize = 512 * 1024;
 
 pub struct Args {
     pub json: bool,
@@ -78,17 +90,53 @@ fn is_present(dir: &Path, part: &Part) -> bool {
             .unwrap_or(false)
 }
 
+/// A `Read` wrapper that reports byte progress at most every 250 ms.
+struct ProgressReader<'a, R> {
+    inner: R,
+    done: u64,
+    total: u64,
+    last: Instant,
+    on_progress: &'a dyn Fn(u64, u64),
+}
+
+impl<'a, R: Read> ProgressReader<'a, R> {
+    fn new(inner: R, total: u64, on_progress: &'a dyn Fn(u64, u64)) -> Self {
+        Self {
+            inner,
+            done: 0,
+            total,
+            last: Instant::now(),
+            on_progress,
+        }
+    }
+}
+
+impl<R: Read> Read for ProgressReader<'_, R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let n = self.inner.read(buf)?;
+        if n > 0 {
+            self.done = self.done.saturating_add(n as u64);
+            if self.last.elapsed() >= Duration::from_millis(250) {
+                self.last = Instant::now();
+                (self.on_progress)(self.done.min(self.total), self.total);
+            }
+        }
+        Ok(n)
+    }
+}
+
+/// RAII cleanup for a per-part staging directory.
+struct StageGuard(PathBuf);
+
+impl Drop for StageGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
 fn go(args: Args) -> Result<()> {
     let json = args.json && !args.list;
-    let steps_total = std::cell::Cell::new(1u32);
-    let step = |n: u32, text: &str| {
-        let of = steps_total.get();
-        if json {
-            println!("{}", json!({"event":"step","n":n,"of":of,"text":text}));
-        } else if !args.list {
-            eprintln!("[{n}/{of}] {text}");
-        }
-    };
+    let out_lock = Mutex::new(());
     let release = crate::release::load_medium_release(args.from.as_deref())?;
     let m = &release.manifest;
 
@@ -128,79 +176,94 @@ fn go(args: Args) -> Result<()> {
         return Ok(());
     }
 
-    steps_total.set(1 + wanted.len() as u32);
-    step(1, "Verified the release's signed manifest");
+    let total_steps = 1 + wanted.len() as u32;
+    let emit_step = |n: u32, text: &str| {
+        let _g = out_lock.lock().unwrap_or_else(|e| e.into_inner());
+        if json {
+            println!("{}", json!({"event":"step","n":n,"of":total_steps,"text":text}));
+        } else if !args.list {
+            eprintln!("[{n}/{total_steps}] {text}");
+        }
+    };
+    let emit_progress = |done: u64, total: u64| {
+        if json {
+            let _g = out_lock.lock().unwrap_or_else(|e| e.into_inner());
+            println!("{}", json!({"event":"progress","done":done,"total":total}));
+        }
+    };
+
+    emit_step(1, "Verified the release's signed manifest");
     let recipe_cache = recipe_cache_dir();
+    fs::create_dir_all(&recipe_cache)
+        .with_context(|| format!("creating {}", recipe_cache.display()))?;
+    fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
+
+    let mut pending: Vec<(u32, &Part)> = Vec::new();
     for (i, part) in wanted.iter().enumerate() {
         let n = i as u32 + 2;
-        let progress = |done: u64, total: u64| {
-            if json {
-                println!("{}", json!({"event":"progress","done":done,"total":total}));
-            }
-        };
         if is_present(&dir, part) {
-            step(
+            emit_step(
                 n,
                 &format!("The {} part is already unpacked", part.category),
             );
-            progress(part.size, part.size);
-            continue;
+            emit_progress(part.size, part.size);
+        } else {
+            pending.push((n, part));
         }
-        step(n, &format!("Fetching the {} part", part.category));
-        ensure!(
-            sha_ok(&part.sha256) && !part.url.is_empty(),
-            "the manifest does not publish the part {} (no address or SHA-256 yet)",
-            part.name
-        );
-        let want = part.sha256.to_ascii_lowercase();
-        let file_name = format!("{}.tar.zst", part.name);
-        let (archive, downloaded) = match &args.from {
-            Some(from) => {
-                let path = from.join(&file_name);
-                let meta = fs::metadata(&path).with_context(|| {
-                    format!(
-                        "cannot read {} (the folder must hold {file_name})",
-                        path.display()
-                    )
-                })?;
-                ensure!(
-                    meta.is_file() && meta.len() == part.size,
-                    "{} is {} bytes, the signed manifest says {}",
-                    path.display(),
-                    meta.len(),
-                    part.size
-                );
-                let got = crate::net::sha256_file(&path)?;
-                ensure!(
-                    got == want,
-                    "{} has SHA-256 {got}, the signed manifest says {want}",
-                    path.display()
-                );
-                progress(part.size, part.size);
-                (path, false)
+    }
+
+    if !pending.is_empty() {
+        let merge_lock = Mutex::new(HashSet::<PathBuf>::new());
+        let workers = pending.len().min(MAX_CONCURRENT_PARTS);
+        let next_idx = AtomicUsize::new(0);
+        let failed = AtomicBool::new(false);
+        let first_err: Mutex<Option<anyhow::Error>> = Mutex::new(None);
+        let from_dir = args.from.as_deref();
+        let plain_http = release.plain_http;
+
+        std::thread::scope(|s| {
+            for _ in 0..workers {
+                let pending = &pending;
+                let dir = &dir;
+                let recipe_cache = &recipe_cache;
+                let next_idx = &next_idx;
+                let failed = &failed;
+                let first_err = &first_err;
+                let merge_lock = &merge_lock;
+                let emit_step = &emit_step;
+                let emit_progress = &emit_progress;
+                s.spawn(move || {
+                    while !failed.load(Ordering::Relaxed) {
+                        let idx = next_idx.fetch_add(1, Ordering::Relaxed);
+                        if idx >= pending.len() {
+                            break;
+                        }
+                        let (n, part) = pending[idx];
+                        if let Err(err) = fetch_and_unpack_part(
+                            n,
+                            part,
+                            from_dir,
+                            dir,
+                            recipe_cache,
+                            plain_http,
+                            emit_step,
+                            emit_progress,
+                            merge_lock,
+                        ) {
+                            failed.store(true, Ordering::Relaxed);
+                            let mut guard = first_err.lock().unwrap_or_else(|e| e.into_inner());
+                            if guard.is_none() {
+                                *guard = Some(err);
+                            }
+                            break;
+                        }
+                    }
+                });
             }
-            None => {
-                fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
-                let report = Report {
-                    step: &|_, _| {},
-                    progress: &progress,
-                };
-                get_archive(
-                    &dir,
-                    &file_name,
-                    &part.archive(),
-                    release.plain_http,
-                    &report,
-                )?;
-                (dir.join(&file_name), true)
-            }
-        };
-        unpack(&archive, &recipe_cache)?;
-        // The record goes after the unpacking: its presence says the whole part is in place.
-        crate::util::write_atomic(&done_file(&dir, part), want.as_bytes(), 0o644)?;
-        if downloaded {
-            // The files live in the recipe cache now; the archive would only take space.
-            let _ = fs::remove_file(&archive);
+        });
+
+        if let Some(err) = first_err.into_inner().unwrap_or_else(|e| e.into_inner()) {
+            return Err(err);
         }
     }
 
@@ -221,6 +284,183 @@ fn go(args: Args) -> Result<()> {
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
+fn fetch_and_unpack_part(
+    n: u32,
+    part: &Part,
+    from_dir: Option<&Path>,
+    dir: &Path,
+    recipe_cache: &Path,
+    plain_http: bool,
+    emit_step: &dyn Fn(u32, &str),
+    emit_progress: &dyn Fn(u64, u64),
+    merge_lock: &Mutex<HashSet<PathBuf>>,
+) -> Result<()> {
+    emit_step(n, &format!("Fetching the {} part", part.category));
+    ensure!(
+        sha_ok(&part.sha256) && !part.url.is_empty(),
+        "the manifest does not publish the part {} (no address or SHA-256 yet)",
+        part.name
+    );
+    let want = part.sha256.to_ascii_lowercase();
+    let file_name = format!("{}.tar.zst", part.name);
+
+    // Stage into a per-part directory on the same filesystem as `recipe_cache`
+    // so we can stream-verify the archive's SHA-256 before committing anything
+    // into the cache, then rename into place in O(1).
+    let stage_dir = recipe_cache.join(format!(".part-stage-{}", part.name));
+    let _ = fs::remove_dir_all(&stage_dir);
+    fs::create_dir_all(&stage_dir)
+        .with_context(|| format!("creating {}", stage_dir.display()))?;
+    let _stage_guard = StageGuard(stage_dir.clone());
+
+    match from_dir {
+        Some(from) => {
+            let path = from.join(&file_name);
+            let meta = fs::metadata(&path).with_context(|| {
+                format!(
+                    "cannot read {} (the folder must hold {file_name})",
+                    path.display()
+                )
+            })?;
+            ensure!(
+                meta.is_file() && meta.len() == part.size,
+                "{} is {} bytes, the signed manifest says {}",
+                path.display(),
+                meta.len(),
+                part.size
+            );
+            let file =
+                fs::File::open(&path).with_context(|| format!("opening {}", path.display()))?;
+            let prog = ProgressReader::new(file, part.size, emit_progress);
+            let (got, read_bytes) = unpack_stream(
+                prog,
+                &path.display().to_string(),
+                Some(part.size),
+                &stage_dir,
+            )?;
+            ensure!(
+                read_bytes == part.size,
+                "{} is {read_bytes} bytes, the signed manifest says {}",
+                path.display(),
+                part.size
+            );
+            ensure!(
+                got == want,
+                "{} has SHA-256 {got}, the signed manifest says {want}",
+                path.display()
+            );
+            emit_progress(part.size, part.size);
+        }
+        None => {
+            let cached_archive = dir.join(&file_name);
+            let partial_archive = dir.join(format!("{file_name}.part"));
+            if cached_archive.exists() || partial_archive.exists() {
+                // Resume or reuse an existing local download via `get_archive`.
+                let report = Report {
+                    step: &|_, _| {},
+                    progress: emit_progress,
+                };
+                get_archive(dir, &file_name, &part.archive(), plain_http, &report)?;
+                let file = fs::File::open(&cached_archive)
+                    .with_context(|| format!("opening {}", cached_archive.display()))?;
+                let (got, _) = unpack_stream(
+                    file,
+                    &cached_archive.display().to_string(),
+                    Some(part.size),
+                    &stage_dir,
+                )?;
+                ensure!(
+                    got == want,
+                    "{} has SHA-256 {got}, the signed manifest says {want}",
+                    cached_archive.display()
+                );
+                let _ = fs::remove_file(&cached_archive);
+            } else {
+                // Stream directly from HTTP -> TeeSha256 -> zstd -> tar -> stage_dir,
+                // avoiding writing and re-reading the compressed archive on disk.
+                ensure!(
+                    part.url.starts_with("https://")
+                        || (plain_http && part.url.starts_with("http://")),
+                    "the manifest's address for {file_name} is not allowed: {} (https is required; http is accepted only when the channel itself is an http:// address)",
+                    part.url
+                );
+                let stream = crate::net::open_stream(&part.url)?;
+                let prog = ProgressReader::new(stream, part.size, emit_progress);
+                let (got, read_bytes) = unpack_stream(prog, &part.url, Some(part.size), &stage_dir)?;
+                ensure!(
+                    read_bytes == part.size,
+                    "{} ended after {read_bytes} of {} bytes",
+                    part.url,
+                    part.size
+                );
+                ensure!(
+                    got == want,
+                    "{file_name} has SHA-256 {got}, the signed manifest says {want}"
+                );
+                emit_progress(part.size, part.size);
+            }
+        }
+    }
+
+    // Verified: merge staged files into `recipe_cache` via O(1) rename.
+    {
+        let mut known_dirs = merge_lock.lock().unwrap_or_else(|e| e.into_inner());
+        merge_staged(&stage_dir, recipe_cache, &mut known_dirs)?;
+    }
+
+    // The record goes after the unpacking: its presence says the whole part is in place.
+    crate::util::write_atomic(&done_file(dir, part), want.as_bytes(), 0o644)?;
+    Ok(())
+}
+
+/// Move all entries from `stage_dir` into `dest` on the same filesystem.
+fn merge_staged(stage_dir: &Path, dest: &Path, known_dirs: &mut HashSet<PathBuf>) -> Result<()> {
+    let mut stack = vec![PathBuf::new()];
+    while let Some(rel_dir) = stack.pop() {
+        let src_dir = if rel_dir.as_os_str().is_empty() {
+            stage_dir.to_path_buf()
+        } else {
+            stage_dir.join(&rel_dir)
+        };
+        for entry in fs::read_dir(&src_dir)
+            .with_context(|| format!("reading staged folder {}", src_dir.display()))?
+        {
+            let entry = entry.with_context(|| format!("reading {}", src_dir.display()))?;
+            let rel = if rel_dir.as_os_str().is_empty() {
+                PathBuf::from(entry.file_name())
+            } else {
+                rel_dir.join(entry.file_name())
+            };
+            let src_path = entry.path();
+            let meta = fs::symlink_metadata(&src_path)
+                .with_context(|| format!("stat {}", src_path.display()))?;
+            if meta.is_dir() {
+                make_dirs(dest, &rel, known_dirs)?;
+                stack.push(rel);
+            } else {
+                let parent = rel.parent().unwrap_or(Path::new(""));
+                let folder = make_dirs(dest, parent, known_dirs)?;
+                let target = folder.join(rel.file_name().context("staged entry has no name")?);
+                match fs::symlink_metadata(&target) {
+                    Ok(m) if m.is_dir() => bail!(
+                        "{} is a folder where a part holds a file",
+                        target.display()
+                    ),
+                    Ok(_) => fs::remove_file(&target)
+                        .with_context(|| format!("replacing {}", target.display()))?,
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                    Err(e) => return Err(e).with_context(|| format!("reading {}", target.display())),
+                }
+                fs::rename(&src_path, &target).with_context(|| {
+                    format!("moving {} to {}", src_path.display(), target.display())
+                })?;
+            }
+        }
+    }
+    Ok(())
+}
+
 /// The archive path as a clean relative path, or `None` when it is absolute, climbs out with
 /// `..`, or names nothing. `.` components are dropped.
 fn clean_relative(path: &Path) -> Option<PathBuf> {
@@ -236,20 +476,34 @@ fn clean_relative(path: &Path) -> Option<PathBuf> {
 }
 
 /// Create the folders of `rel` under `root` one at a time, refusing any that exists as a
-/// symbolic link (never followed), and return the full path.
-fn make_dirs(root: &Path, rel: &Path) -> Result<PathBuf> {
+/// symbolic link (never followed), memoizing verified directories in `known`, and return the
+/// full path.
+fn make_dirs(root: &Path, rel: &Path, known: &mut HashSet<PathBuf>) -> Result<PathBuf> {
+    if rel.as_os_str().is_empty() {
+        return Ok(root.to_path_buf());
+    }
+    let full = root.join(rel);
+    if known.contains(&full) {
+        return Ok(full);
+    }
     let mut path = root.to_path_buf();
     for component in rel.components() {
         path.push(component);
+        if known.contains(&path) {
+            continue;
+        }
         match fs::symlink_metadata(&path) {
-            Ok(meta) if meta.is_dir() => {}
+            Ok(meta) if meta.is_dir() => {
+                known.insert(path.clone());
+            }
             Ok(_) => bail!(
                 "{} exists and is not a folder; the part would be written through it",
                 path.display()
             ),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
                 fs::create_dir(&path).with_context(|| format!("creating {}", path.display()))?;
                 fs::set_permissions(&path, fs::Permissions::from_mode(0o755))?;
+                known.insert(path.clone());
             }
             Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
         }
@@ -278,21 +532,40 @@ fn link_stays_inside(at: &Path, target: &Path) -> bool {
     true
 }
 
-/// Unpack the tar.zst `archive` into `dest`: regular files, folders and links that stay
-/// inside; nothing is written through a symbolic link, and an absolute path, a `..`, a hard
-/// link or a special file ends the unpacking with an error.
-fn unpack(archive: &Path, dest: &Path) -> Result<()> {
+fn copy_buffered<R: Read, W: Write>(reader: &mut R, writer: &mut W, buf: &mut [u8]) -> io::Result<u64> {
+    let mut total = 0u64;
+    loop {
+        let n = reader.read(buf)?;
+        if n == 0 {
+            break;
+        }
+        writer.write_all(&buf[..n])?;
+        total += n as u64;
+    }
+    Ok(total)
+}
+
+/// Stream-unpack a `.tar.zst` reader into `dest` while computing its SHA-256 and byte count.
+fn unpack_stream<R: Read>(
+    reader: R,
+    source_label: &str,
+    max_bytes: Option<u64>,
+    dest: &Path,
+) -> Result<(String, u64)> {
     fs::create_dir_all(dest).with_context(|| format!("creating {}", dest.display()))?;
-    let decoder = zstd::stream::read::Decoder::new(BufReader::new(
-        fs::File::open(archive).with_context(|| format!("opening {}", archive.display()))?,
-    ))
-    .with_context(|| format!("reading {}", archive.display()))?;
+    let tee = TeeSha256::new(reader, max_bytes);
+    let decoder =
+        zstd::stream::read::Decoder::with_buffer(BufReader::with_capacity(STREAM_BUF_SIZE, tee))
+            .with_context(|| format!("reading {source_label}"))?;
     let mut tar = tar::Archive::new(decoder);
+    let mut known_dirs = HashSet::new();
+    let mut copy_buf = vec![0u8; COPY_BUF_SIZE];
+
     for entry in tar
         .entries()
-        .with_context(|| format!("reading {}", archive.display()))?
+        .with_context(|| format!("reading {source_label}"))?
     {
-        let mut entry = entry.with_context(|| format!("reading {}", archive.display()))?;
+        let mut entry = entry.with_context(|| format!("reading {source_label}"))?;
         let kind = entry.header().entry_type();
         if kind.is_pax_global_extensions() || kind.is_pax_local_extensions() {
             continue;
@@ -303,27 +576,25 @@ fn unpack(archive: &Path, dest: &Path) -> Result<()> {
                 continue; // the root folder itself ("./")
             }
             bail!(
-                "{} holds the path {:?}, which is absolute or leaves the cache folder; part archives hold paths relative to it",
-                archive.display(),
+                "{source_label} holds the path {:?}, which is absolute or leaves the cache folder; part archives hold paths relative to it",
                 raw
             );
         };
         if kind.is_dir() {
-            make_dirs(dest, &rel)?;
+            make_dirs(dest, &rel, &mut known_dirs)?;
             continue;
         }
         let parent = rel.parent().unwrap_or(Path::new(""));
-        let folder = make_dirs(dest, parent)?;
+        let folder = make_dirs(dest, parent, &mut known_dirs)?;
         let target = folder.join(rel.file_name().context("entry has no name")?);
         match fs::symlink_metadata(&target) {
             Ok(meta) if meta.is_dir() => bail!(
-                "{} is a folder where {} holds a file",
-                target.display(),
-                archive.display()
+                "{} is a folder where {source_label} holds a file",
+                target.display()
             ),
             Ok(_) => fs::remove_file(&target)
                 .with_context(|| format!("replacing {}", target.display()))?,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
             Err(e) => return Err(e).with_context(|| format!("reading {}", target.display())),
         }
         if kind.is_file() {
@@ -336,16 +607,14 @@ fn unpack(archive: &Path, dest: &Path) -> Result<()> {
                 .open(&target)
                 .with_context(|| format!("creating {}", target.display()))?;
             let size = entry.header().size()?;
-            let copied = std::io::copy(&mut entry, &mut out).with_context(|| {
-                format!("unpacking {} from {}", rel.display(), archive.display())
+            let copied = copy_buffered(&mut entry, &mut out, &mut copy_buf).with_context(|| {
+                format!("unpacking {} from {source_label}", rel.display())
             })?;
             ensure!(
                 copied == size,
-                "{} ends inside {}",
-                archive.display(),
+                "{source_label} ends inside {}",
                 rel.display()
             );
-            out.flush()?;
         } else if kind.is_symlink() {
             let link = entry
                 .link_name()?
@@ -353,8 +622,7 @@ fn unpack(archive: &Path, dest: &Path) -> Result<()> {
                 .into_owned();
             ensure!(
                 link_stays_inside(&rel, &link),
-                "{} holds the link {} -> {}, which points outside the cache folder",
-                archive.display(),
+                "{source_label} holds the link {} -> {}, which points outside the cache folder",
                 rel.display(),
                 link.display()
             );
@@ -362,11 +630,13 @@ fn unpack(archive: &Path, dest: &Path) -> Result<()> {
                 .with_context(|| format!("creating {}", target.display()))?;
         } else {
             bail!(
-                "{} holds {} of a kind part archives do not carry (files, folders and links only)",
-                archive.display(),
+                "{source_label} holds {} of a kind part archives do not carry (files, folders and links only)",
                 rel.display()
             );
         }
     }
-    Ok(())
+
+    let tee = tar.into_inner().finish().into_inner();
+    tee.drain_and_finish()
+        .with_context(|| format!("finishing stream for {source_label}"))
 }
