@@ -136,17 +136,73 @@ pub fn into_cache(channel: &Verified, report: &Report) -> Result<PathBuf> {
 }
 
 /// The release's three archives in `dir`: one that is there with the manifest's SHA-256
-/// stays, any other is downloaded.
+/// stays, any other is downloaded. When `base_manifest` and `base_segments` are published
+/// (1.1 -> 1.2+ wire deltas), downloads only changed segments into `<cache>/segments/`
+/// and links them into `<dir>/segments/`; otherwise fetches monolithic `base.tar.zst`.
 pub fn archives(dir: &Path, release: &Verified, report: &Report) -> Result<()> {
     let m = &release.manifest;
-    let parts: [(&str, &Archive, &str); 3] = [
-        ("base.tar.zst", &m.base, "Downloading the base"),
-        ("boot.tar.zst", &m.boot, "Downloading the boot files"),
-        ("recipes.tar.zst", &m.recipes, "Downloading the recipes"),
-    ];
-    for (i, (name, archive, text)) in parts.iter().enumerate() {
-        (report.step)(i as u32 + 1, text);
-        get_archive(dir, name, archive, release.plain_http, report)?;
+    let has_delta_segments = m
+        .base_manifest
+        .as_ref()
+        .is_some_and(|bm| !bm.url.is_empty() && !bm.sha256.is_empty())
+        && !m.base_segments.is_empty()
+        && m.base_segments
+            .iter()
+            .all(|s| !s.url.is_empty() && !s.sha256.is_empty());
+
+    if has_delta_segments {
+        (report.step)(1, "Downloading changed base segments");
+        fetch_base_segments(dir, release, report)?;
+    } else {
+        (report.step)(1, "Downloading the base");
+        get_archive(dir, "base.tar.zst", &m.base, release.plain_http, report)?;
+    }
+    (report.step)(2, "Downloading the boot files");
+    get_archive(dir, "boot.tar.zst", &m.boot, release.plain_http, report)?;
+    (report.step)(3, "Downloading the recipes");
+    get_archive(dir, "recipes.tar.zst", &m.recipes, release.plain_http, report)?;
+    Ok(())
+}
+
+/// Fetch `base-manifest.json` and only the `base_segments` whose content-addressed
+/// SHA-256 is not already present in `<cache>/segments/`.
+fn fetch_base_segments(dir: &Path, release: &Verified, report: &Report) -> Result<()> {
+    let m = &release.manifest;
+    let Some(base_manifest) = m.base_manifest.as_ref() else {
+        return Ok(());
+    };
+    get_archive(
+        dir,
+        "base-manifest.json",
+        base_manifest,
+        release.plain_http,
+        report,
+    )?;
+    let shared_segments = cache_dir().join("segments");
+    let serial_segments = dir.join("segments");
+    fs::create_dir_all(&shared_segments)
+        .with_context(|| format!("creating {}", shared_segments.display()))?;
+    fs::create_dir_all(&serial_segments)
+        .with_context(|| format!("creating {}", serial_segments.display()))?;
+    for seg in &m.base_segments {
+        let key_name = format!("{}.tar.zst", seg.sha256.to_ascii_lowercase());
+        get_archive(
+            &shared_segments,
+            &key_name,
+            &seg.archive(),
+            release.plain_http,
+            report,
+        )?;
+        let src = shared_segments.join(&key_name);
+        let dst = serial_segments.join(format!("{}.tar.zst", seg.name));
+        if dst.exists() {
+            let _ = fs::remove_file(&dst);
+        }
+        if fs::hard_link(&src, &dst).is_err() {
+            fs::copy(&src, &dst).with_context(|| {
+                format!("linking segment {} to {}", src.display(), dst.display())
+            })?;
+        }
     }
     Ok(())
 }

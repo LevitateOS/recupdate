@@ -110,6 +110,27 @@ impl Part {
     }
 }
 
+/// One content-addressed segment of the base tree for 1.1 -> 1.2+ wire deltas
+/// (e.g. `usr-lib`, `usr-share`, `usr-bin`, `etc`, `other`). Optional: 1.0 -> 1.1
+/// releases omit `base_manifest` and `base_segments` and use monolithic `base`.
+#[derive(Deserialize, Clone)]
+pub struct BaseSegment {
+    pub name: String,
+    pub url: String,
+    pub sha256: String,
+    pub size: u64,
+}
+
+impl BaseSegment {
+    pub fn archive(&self) -> Archive {
+        Archive {
+            url: self.url.clone(),
+            sha256: self.sha256.clone(),
+            size: self.size,
+        }
+    }
+}
+
 #[derive(Deserialize, Clone)]
 pub struct Manifest {
     pub schema: u32,
@@ -119,6 +140,13 @@ pub struct Manifest {
     #[serde(default)]
     pub date: String,
     pub base: Archive,
+    /// Optional 1.1 -> 1.2+ wire-delta base manifest (content-addressed segment index).
+    #[serde(default)]
+    pub base_manifest: Option<Archive>,
+    /// Optional 1.1 -> 1.2+ wire-delta base segments; unchanged segments are reused
+    /// from `/var/cache/recupdate/segments/<sha256>.tar.zst` without re-downloading.
+    #[serde(default)]
+    pub base_segments: Vec<BaseSegment>,
     pub boot: Archive,
     pub recipes: Archive,
     #[serde(default)]

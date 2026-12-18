@@ -404,8 +404,29 @@ replace; refusing to change the files the system runs from",
         let entry_path = self.esp.join(ENTRIES_DIR).join(&entry_name);
         let written = (|| -> Result<()> {
             fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
+            let keymap = recinit::microcode::configured_keymap(Path::new("/"));
             for name in [INITRD_FILE, KERNEL_FILE] {
-                target_root::copy_durable(&files.dir.join(name), &dir.join(name))?;
+                let src = files.dir.join(name);
+                let dest = dir.join(name);
+                if name == INITRD_FILE {
+                    let tailored = dir.join(format!(".{INITRD_FILE}.tailored"));
+                    match recinit::microcode::tailor_initramfs_for_host(
+                        &src,
+                        &tailored,
+                        Some(&keymap),
+                    ) {
+                        Ok(true) => {
+                            fs::rename(&tailored, &dest).with_context(|| {
+                                format!("installing tailored {}", dest.display())
+                            })?;
+                            continue;
+                        }
+                        _ => {
+                            let _ = fs::remove_file(&tailored);
+                        }
+                    }
+                }
+                target_root::copy_durable(&src, &dest)?;
             }
             target_root::sync_dir(&dir)?;
             let text = format!(
