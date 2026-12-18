@@ -12,7 +12,7 @@ use std::fs;
 use std::io::{self, BufReader, Read, Write};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -199,6 +199,8 @@ fn go(args: Args) -> Result<()> {
     fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
 
     let mut pending: Vec<(u32, &Part)> = Vec::new();
+    let total_all_bytes: u64 = wanted.iter().map(|p| p.size).sum();
+    let agg_done_bytes = AtomicU64::new(0);
     for (i, part) in wanted.iter().enumerate() {
         let n = i as u32 + 2;
         if is_present(&dir, part) {
@@ -206,7 +208,10 @@ fn go(args: Args) -> Result<()> {
                 n,
                 &format!("The {} part is already unpacked", part.category),
             );
-            emit_progress(part.size, part.size);
+            let done = agg_done_bytes
+                .fetch_add(part.size, Ordering::Relaxed)
+                .saturating_add(part.size);
+            emit_progress(done, total_all_bytes);
         } else {
             pending.push((n, part));
         }
@@ -220,6 +225,7 @@ fn go(args: Args) -> Result<()> {
         let first_err: Mutex<Option<anyhow::Error>> = Mutex::new(None);
         let from_dir = args.from.as_deref();
         let plain_http = release.plain_http;
+        let last_reported_done = AtomicU64::new(agg_done_bytes.load(Ordering::Relaxed));
 
         std::thread::scope(|s| {
             for _ in 0..workers {
@@ -232,6 +238,8 @@ fn go(args: Args) -> Result<()> {
                 let merge_lock = &merge_lock;
                 let emit_step = &emit_step;
                 let emit_progress = &emit_progress;
+                let agg_done_bytes = &agg_done_bytes;
+                let last_reported_done = &last_reported_done;
                 s.spawn(move || {
                     while !failed.load(Ordering::Relaxed) {
                         let idx = next_idx.fetch_add(1, Ordering::Relaxed);
@@ -239,6 +247,22 @@ fn go(args: Args) -> Result<()> {
                             break;
                         }
                         let (n, part) = pending[idx];
+                        let reported_for_part = AtomicU64::new(0);
+                        let part_progress = |done: u64, _total: u64| {
+                            let clamped = done.min(part.size);
+                            let prev = reported_for_part.swap(clamped, Ordering::Relaxed);
+                            let delta = clamped.saturating_sub(prev);
+                            if delta > 0 {
+                                let agg = agg_done_bytes
+                                    .fetch_add(delta, Ordering::Relaxed)
+                                    .saturating_add(delta)
+                                    .min(total_all_bytes);
+                                let prev_out = last_reported_done.fetch_max(agg, Ordering::Relaxed);
+                                if agg >= prev_out {
+                                    emit_progress(agg, total_all_bytes);
+                                }
+                            }
+                        };
                         if let Err(err) = fetch_and_unpack_part(
                             n,
                             part,
@@ -247,7 +271,7 @@ fn go(args: Args) -> Result<()> {
                             recipe_cache,
                             plain_http,
                             emit_step,
-                            emit_progress,
+                            &part_progress,
                             merge_lock,
                         ) {
                             failed.store(true, Ordering::Relaxed);

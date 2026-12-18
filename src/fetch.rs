@@ -150,12 +150,10 @@ pub fn archives(dir: &Path, release: &Verified, report: &Report) -> Result<()> {
             .iter()
             .all(|s| !s.url.is_empty() && !s.sha256.is_empty());
 
+    (report.step)(1, "Downloading the base");
+    get_archive(dir, "base.tar.zst", &m.base, release.plain_http, report)?;
     if has_delta_segments {
-        (report.step)(1, "Downloading changed base segments");
         fetch_base_segments(dir, release, report)?;
-    } else {
-        (report.step)(1, "Downloading the base");
-        get_archive(dir, "base.tar.zst", &m.base, release.plain_http, report)?;
     }
     (report.step)(2, "Downloading the boot files");
     get_archive(dir, "boot.tar.zst", &m.boot, release.plain_http, report)?;
@@ -185,6 +183,15 @@ fn fetch_base_segments(dir: &Path, release: &Verified, report: &Report) -> Resul
     fs::create_dir_all(&serial_segments)
         .with_context(|| format!("creating {}", serial_segments.display()))?;
     for seg in &m.base_segments {
+        ensure!(
+            !seg.name.is_empty()
+                && seg.name != "."
+                && seg.name != ".."
+                && !seg.name.contains('/')
+                && !seg.name.contains('\\'),
+            "the release's base segment name {:?} is not a plain filename",
+            seg.name
+        );
         let key_name = format!("{}.tar.zst", seg.sha256.to_ascii_lowercase());
         get_archive(
             &shared_segments,
