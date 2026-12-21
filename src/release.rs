@@ -157,6 +157,10 @@ pub struct Manifest {
     /// it counts as fresh. Never in a release's own `release.json`.
     #[serde(default)]
     pub channel: Option<crate::trust::ChannelInfo>,
+    /// Beside `channel`, never in a release's own `release.json`: the signed app updates for
+    /// this release, read by `app_updates` so that a bad one never costs the release check.
+    #[serde(default)]
+    pub app_updates: Option<serde_json::Value>,
 }
 
 impl Manifest {
@@ -181,6 +185,8 @@ pub struct Verified {
     pub revocation_notes: Vec<String>,
     /// How fresh the channel is (channel files only; `None` for a release's own manifest).
     pub freshness: Option<crate::trust::Freshness>,
+    /// What the channel's app updates come to (channel files only; empty otherwise).
+    pub app_updates: crate::app_updates::Offer,
 }
 
 pub struct OsRelease {
@@ -299,6 +305,7 @@ pub fn load_channel(need: crate::trust::Need) -> Result<Verified> {
         .context(ChannelRejected));
     }
     let freshness = crate::trust::freshness(&os.id, manifest.channel.as_ref(), &signer, &trust);
+    let app_updates = crate::app_updates::offer(&trust, &installed, &manifest, &signer);
     Ok(Verified {
         plain_http: url.starts_with("http://"),
         manifest,
@@ -308,6 +315,7 @@ pub fn load_channel(need: crate::trust::Need) -> Result<Verified> {
         list_date: trust.list_date.clone(),
         revocation_notes: trust.notes.clone(),
         freshness: Some(freshness),
+        app_updates,
     })
 }
 
@@ -318,6 +326,10 @@ pub struct State {
     pub unfinished: Vec<String>,
     /// Nothing of the release is left to install.
     pub complete: bool,
+    /// The installed versions of the programs an app update may change; none from a Recipe that
+    /// knows no app updates.
+    #[serde(default)]
+    pub apps: std::collections::BTreeMap<String, String>,
     schema_version: u32,
     serial: Option<u64>,
 }
@@ -333,6 +345,7 @@ pub fn state(installed: &Installed) -> State {
         State {
             unfinished: Vec::new(),
             complete: true,
+            apps: Default::default(),
             schema_version: 1,
             serial: None,
         }
@@ -479,6 +492,7 @@ pub fn load_medium_release(from: Option<&Path>) -> Result<Verified> {
         list_date: trust.list_date.clone(),
         revocation_notes: trust.notes.clone(),
         freshness: None,
+        app_updates: Default::default(),
     })
 }
 
@@ -544,5 +558,6 @@ pub fn load_fetched(dir: &Path) -> Result<Verified> {
         list_date: trust.list_date.clone(),
         revocation_notes: trust.notes.clone(),
         freshness: None,
+        app_updates: Default::default(),
     })
 }

@@ -2,6 +2,7 @@
 //! Design: docs/release-engineering.md (sections 5 and 10).
 
 mod after_update;
+mod app_updates;
 mod apply;
 mod boot;
 mod check;
@@ -68,6 +69,13 @@ enum Cmd {
         #[arg(long)]
         list: bool,
     },
+    /// Check now for updates of the programs that may change between releases (Firefox), and
+    /// keep them for `recipe --system update` (root). Installs nothing; `notice` does the same
+    /// every day.
+    AppUpdates {
+        #[arg(long)]
+        json: bool,
+    },
     /// Run the check and write available.json (root; run daily by a timer).
     Notice,
     /// Send one desktop notification per new serial (run at session start for each user).
@@ -116,6 +124,7 @@ fn main() {
             from,
             list,
         }),
+        Cmd::AppUpdates { json } => app_updates::run(json),
         Cmd::Notice => check::notice(),
         Cmd::NotifyUser => notify::run(),
         Cmd::AfterUpdate => after_update::run(),

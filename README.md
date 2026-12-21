@@ -11,12 +11,13 @@ window and decides nothing: recab, the mutable updater and the apps call it. Des
 | `recupdate check [--json]` | anyone | Fetch the channel file, verify it, say whether a newer release exists, whether the installed one is only partly installed (below), and whether an apply was interrupted. Exit 0 whether or not one exists; non-zero with the reason on stderr when the check failed. |
 | `recupdate fetch [--json]` | root | Download the release's `base`, `boot` and `recipes` archives into the cache folder and verify each SHA-256. Interrupted downloads resume. Refuses the installed serial unless that release is only partly installed or `--reinstall` is given. |
 | `recupdate fetch-parts [--json] [--categories a,b] [--from DIR] [--list]` | root | Download the category parts of the release this medium was built from, verify them and unpack them into Recipe's package cache (below). |
-| `recupdate notice` | root | Run the check and write `available.json`. Run daily by a timer. A failed check keeps the previous file. `check = off` in `/etc/recupdate.conf` stops it before it touches the network (below). |
-| `recupdate notify-user` | each user | Read `available.json`; send one desktop notification per new serial (`notify-send`, else `gdbus call`), one when the installed release is only partly installed (asked of Recipe, not read from the file), and one per new channel error or stale reason. Its line names the Recab app on an A/B system and the Updater otherwise, decided by the A/B facts (the kernel option, recab's installation record, the root marker), never by whether `/usr/bin/recab` exists: every base carries recab. It also sends one notification per entry of the after-update check of a release the user has not seen. A notification that cannot be sent is logged to stderr and the others still go out. |
+| `recupdate app-updates` | root | Check now and keep the channel's signed app updates (Firefox) for the installed release; `--json`. Installs nothing (below). |
+| `recupdate notice` | root | Run the check, keep the channel's app updates and write `available.json`. Run daily by a timer. A failed check keeps the previous file. `check = off` in `/etc/recupdate.conf` stops it before it touches the network (below). |
+| `recupdate notify-user` | each user | Read `available.json`; send one desktop notification per new serial (`notify-send`, else `gdbus call`), one when the installed release is only partly installed (asked of Recipe, not read from the file), one per new version of a kept app update, and one per new channel error or stale reason. Its line names the Recab app on an A/B system and the Updater otherwise, decided by the A/B facts (the kernel option, recab's installation record, the root marker), never by whether `/usr/bin/recab` exists: every base carries recab. It also sends one notification per entry of the after-update check of a release the user has not seen. A notification that cannot be sent is logged to stderr and the others still go out. |
 | `recupdate after-update` | root, at boot | Once per installed release: run `recipe --system check-libraries --json` and write `after-update.json` (below). Does nothing when `checked-serial` already names the installed serial and the release is complete. It also brings `available.json` up to date with what is installed now, without the network. Never fails: a check that could not run is written into the file and tried again at the next boot. |
 | `recupdate apply [--json]` | root | Install the channel's release on a mutable installation (below). Refuses an A/B installation and names `recab update`. |
 
-`check --json` prints `{"schema":1,"os":…,"installed":{"version","serial"},"available":null | {…},"interrupted":null | {"version","serial"},"automatic":true | false,"checked_at":…,"channel":{"issued","expires","signer","stale":null | {"reason","since","message"}},"revocations":"checked" | "unchecked","revocation_list":{"date","notes":[…]}}`.
+`check --json` prints `{"schema":1,"os":…,"installed":{"version","serial"},"available":null | {…},"interrupted":null | {"version","serial"},"automatic":true | false,"checked_at":…,"channel":{"issued","expires","signer","stale":null | {"reason","since","message"}},"revocations":"checked" | "unchecked","revocation_list":{"date","notes":[…]},"app_updates":[{"name","app_version","date","notes","stored"}],"app_update_notes":[…]}`.
 `available` is `{"version","serial","date","notes","download_bytes","unfinished":[…]}`; `unfinished`
 is empty for a newer release. `channel` is null when the channel could not be reached and the answer is
 about the partly installed release in the cache (below).
@@ -112,6 +113,30 @@ signer; a remembered value whose signer is withdrawn now is dropped), when `expi
 passed, or when the object is missing. A stale channel is still accepted: `check` prints the
 message, `apply` and `fetch` print it as a warning, `notify-user` sends it once per reason,
 and the report carries it in `channel.stale`.
+
+## App updates (Firefox between releases)
+
+`stable.json` may carry `app_updates` inside its signed bytes: a newer recipe and pins for
+Firefox, for exactly the release the file names (`docs/release-engineering.md`, section 8 item 7
+and section 10). `src/app_updates.rs` reads it after the checks above.
+
+- **What is accepted.** Only names in the list in the code (`firefox`); another name is left out
+  and reported, signed or not. Exactly `firefox.rhai` and `firefox.pins`, each once, not empty, at
+  most 32 KiB; an app version, a date, a web address or nothing as notes. Anything else refuses
+  the whole set.
+- **When.** Only when the channel's serial is the installed one.
+- **What is kept.** `notice`, daily, and `app-updates`, by hand, write the set to
+  `<state>/app-updates/<serial>/` in one exchange of folders, with `update.json` beside the files.
+  A lower number than the kept one, or the same number with other content, is refused. A channel
+  that is refused, out of reach or without `app_updates` changes nothing. `check` never writes.
+- **A withdrawn key.** What a withdrawn key signed is dropped, with its number, so a new key can
+  publish again. An installed Firefox stays; `recipe --system install firefox` puts the
+  release's copy back.
+- **What is offered.** `app_updates` in the report names what is newer than the installed program,
+  as `recipe --system release-state --json` gives it (`apps`); a program that is not installed is
+  not offered. Installing is Recipe's: `recipe --system update firefox`.
+- **Old folders.** On a mutable install the folders of lower serials are removed. On A/B they
+  stay, because the other root may still be of that release.
 
 ## `recupdate fetch-parts` (the installer's package cache)
 
@@ -226,6 +251,7 @@ complete) and continues with it from step 3.
 | Channel | `https://raw.githubusercontent.com/LevitateOS/releases/main/channels/<os>/stable.json` (+ `.sig`) |
 | Fetched release | `/var/cache/recupdate/<serial>/` (other serial folders are removed after a fetch, except the one an interrupted apply names) |
 | Last check | `/var/lib/recupdate/available.json` |
+| Kept app updates | `/var/lib/recupdate/app-updates/<serial>/` |
 | Daily check switch | `/etc/recupdate.conf` (optional; `check = on` or `check = off`; mode 0644) |
 | Interrupted apply | `/var/lib/recupdate/applying.json` |
 | Apply lock | `/run/lock/recupdate-apply.lock` |

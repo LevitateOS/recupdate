@@ -182,6 +182,8 @@ fn build_report(
         "channel": channel.freshness.as_ref().map(|f| f.to_json()),
         "revocations": channel.revocations,
         "revocation_list": { "date": channel.list_date, "notes": channel.revocation_notes },
+        "app_updates": channel.app_updates.json(state),
+        "app_update_notes": channel.app_updates.notes,
     })
 }
 
@@ -227,15 +229,14 @@ pub fn refresh(installed: &crate::release::Installed, state: &crate::release::St
     }
     report["installed"] = json!({ "version": installed.version, "serial": installed.serial });
     report["interrupted"] = interrupted();
+    report["app_updates"] = crate::app_updates::kept_json(installed, state);
     // The kept report's support state, refreshed like the installed
     // release: os-release is local, and the line may have ended since
     // this report was written.
     if let Ok(os) = crate::release::os_release() {
         set_support(&mut report, &os);
     }
-    let mut text = serde_json::to_string(&report)?;
-    text.push('\n');
-    crate::util::write_atomic(&path, text.as_bytes(), 0o644)
+    write_report(&report)
 }
 
 /// The report of a channel that downloaded and was refused: no `available`, and the one-line
@@ -243,6 +244,7 @@ pub fn refresh(installed: &crate::release::Installed, state: &crate::release::St
 fn rejected_report(
     os: &crate::release::OsRelease,
     installed: &crate::release::Installed,
+    state: &crate::release::State,
     error: &anyhow::Error,
     automatic: bool,
 ) -> Value {
@@ -259,6 +261,7 @@ fn rejected_report(
         "checked_at": crate::util::now_rfc3339(),
         "channel": { "error": line },
         "revocations": "unchecked",
+        "app_updates": crate::app_updates::kept_json(installed, state),
     })
 }
 
@@ -314,6 +317,7 @@ pub fn check(json: bool) -> Result<()> {
         {
             eprintln!("recupdate: {}", note.as_str().unwrap_or(""));
         }
+        print_app_update_notes(&report);
         let installed = &report["installed"];
         if let Some(i) = report["interrupted"].as_object() {
             println!(
@@ -349,7 +353,47 @@ pub fn check(json: bool) -> Result<()> {
                 installed["version"].as_str().unwrap_or("")
             ),
         }
+        for line in crate::app_updates::lines(&report) {
+            println!("{line}");
+        }
     }
+    Ok(())
+}
+
+fn print_app_update_notes(report: &Value) {
+    for note in report["app_update_notes"].as_array().into_iter().flatten() {
+        eprintln!("recupdate: {}", note.as_str().unwrap_or(""));
+    }
+}
+
+fn write_report(report: &Value) -> Result<()> {
+    let mut text = serde_json::to_string(report)?;
+    text.push('\n');
+    crate::util::write_atomic(&state_dir().join("available.json"), text.as_bytes(), 0o644)
+}
+
+/// Check, keep the channel's app updates and write `available.json`, for
+/// `recupdate app-updates`: asked for by hand, so the switch of the daily check does not matter
+/// and a failed check is an error. Also returns whether the app updates were refused.
+pub fn check_and_keep() -> Result<(Value, bool)> {
+    let os = crate::release::os_release()?;
+    let installed = crate::release::installed()?;
+    let state = crate::release::state(&installed);
+    let automatic = crate::release::automatic_check(false)?;
+    let channel = crate::release::load_channel(crate::trust::Need::BestEffort);
+    crate::app_updates::forget_withdrawn()?;
+    let mut channel = channel?;
+    keep(&mut channel, &installed)?;
+    let report = build_report(&os, &installed, &state, &channel, automatic);
+    print_app_update_notes(&report);
+    write_report(&report)?;
+    Ok((report, channel.app_updates.refused()))
+}
+
+/// Keep the channel's app updates, and see them as kept in the report that follows.
+fn keep(channel: &mut crate::release::Verified, installed: &crate::release::Installed) -> Result<()> {
+    crate::app_updates::store(channel, installed)?;
+    channel.app_updates.stored();
     Ok(())
 }
 
@@ -392,9 +436,7 @@ pub fn notice() -> Result<()> {
             if let Ok(os) = release::os_release() {
                 set_support(&mut old, &os);
             }
-            let mut text = serde_json::to_string(&old)?;
-            text.push('\n');
-            crate::util::write_atomic(&path, text.as_bytes(), 0o644)?;
+            write_report(&old)?;
         } else if path.exists() {
             // A damaged or unfinished file stays as it is (nothing here can say what it was),
             // but it is said: silence would leave the apps reading it for ever.
@@ -422,15 +464,27 @@ pub fn notice() -> Result<()> {
         }
     };
     let state = release::state(&installed);
-    let report = match release::load_next(crate::trust::Need::BestEffort, &installed, &state) {
-        Ok(channel) => build_report(&os, &installed, &state, &channel, automatic),
+    let channel = release::load_next(crate::trust::Need::BestEffort, &installed, &state);
+    // Nothing about app updates keeps the release check from being reported.
+    if let Err(error) = crate::app_updates::forget_withdrawn() {
+        eprintln!("recupdate: the kept app updates were not checked: {error:#}");
+    }
+    let report = match channel {
+        Ok(mut channel) => {
+            if let Err(error) = keep(&mut channel, &installed) {
+                eprintln!("recupdate: the channel's app updates were not kept: {error:#}");
+            }
+            let report = build_report(&os, &installed, &state, &channel, automatic);
+            print_app_update_notes(&report);
+            report
+        }
         Err(error) => {
             if error.downcast_ref::<KeyFileFault>().is_some() {
                 return Err(error);
             }
             if release::is_rejected(&error) {
                 eprintln!("recupdate: the update channel was refused: {error:#}");
-                rejected_report(&os, &installed, &error, automatic)
+                rejected_report(&os, &installed, &state, &error, automatic)
             } else {
                 eprintln!("recupdate: could not check for an update: {error:#}");
                 // Offline or no channel yet: the old report stays; only the attempt is noted.
@@ -443,16 +497,13 @@ pub fn notice() -> Result<()> {
                 {
                     old["automatic"] = json!(automatic);
                     old["attempted_at"] = json!(crate::util::now_rfc3339());
+                    old["app_updates"] = crate::app_updates::kept_json(&installed, &state);
                     set_support(&mut old, &os);
-                    let mut text = serde_json::to_string(&old)?;
-                    text.push('\n');
-                    crate::util::write_atomic(&path, text.as_bytes(), 0o644)?;
+                    write_report(&old)?;
                 }
                 return Ok(());
             }
         }
     };
-    let mut text = serde_json::to_string(&report)?;
-    text.push('\n');
-    crate::util::write_atomic(&path, text.as_bytes(), 0o644)
+    write_report(&report)
 }

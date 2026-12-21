@@ -1,5 +1,5 @@
 //! `recupdate notify-user`: one desktop notification per new serial per user, one when the
-//! installed release is only partly installed, one per new
+//! installed release is only partly installed, one per new version of an app update, one per new
 //! channel warning (a stale channel or a refused one), and one per program the after-update
 //! check of a new release found broken (`recupdate after-update`).
 
@@ -98,6 +98,16 @@ fn warn(report: &serde_json::Value) -> Result<()> {
     Ok(())
 }
 
+/// One notification per new version of an app update that is kept and not installed. Asked of
+/// Recipe and the kept set here, not read from the report: it may be installed since.
+fn app_updates(installed: &crate::release::Installed, state: &crate::release::State) -> Result<()> {
+    for (key, title, body) in crate::app_updates::notices(installed, state) {
+        let name = key.split(' ').next().unwrap_or_default();
+        notify_once(&memory_dir().join(format!("last-app-update-{name}")), &key, &title, &body)?;
+    }
+    Ok(())
+}
+
 /// Quote a string as a GVariant text literal.
 fn gv(text: &str) -> String {
     format!("'{}'", text.replace('\\', "\\\\").replace('\'', "\\'"))
@@ -188,6 +198,10 @@ pub fn run() -> Result<()> {
         ("the updater", "recupdate apply")
     };
     let installed = crate::release::installed()?;
+    let state = crate::release::state(&installed);
+    if let Err(error) = app_updates(&installed, &state) {
+        eprintln!("recupdate: notify-user: the app update was not shown: {error:#}");
+    }
     let newer = report["available"]["serial"]
         .as_u64()
         .filter(|serial| *serial > installed.serial);
@@ -198,7 +212,7 @@ pub fn run() -> Result<()> {
             format!("{name} {version} is available"),
             format!("Open {app} to update."),
         )
-    } else if !crate::release::state(&installed).unfinished.is_empty() {
+    } else if !state.unfinished.is_empty() {
         // Asked of Recipe here, not read from the report: the boot job that brings that up to
         // date may still run when the first person logs in. A release this user was told of as
         // new is told of again.
