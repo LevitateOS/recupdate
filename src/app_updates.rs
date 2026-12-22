@@ -1,9 +1,12 @@
 //! App updates: a program of the release that may also change between two releases, with an
-//! update signed like one. Design: docs/release-engineering.md sections 4 and 8 (item 7).
+//! update signed like one: Firefox, and each of the system's own rec* tools by itself.
+//! Design: docs/release-engineering.md sections 4 and 8 (items 7 and 8).
 //!
-//! The signed channel file carries them in `app_updates`, for exactly the release it names:
+//! The signed channel file carries them in `app_updates`, for the release it names. One with a
+//! `min_serial` is also for the releases from that serial on, so that a computer which has not
+//! taken the newest release still gets it; without one it needs the release the channel names.
 //! `{"number": N, "apps": [{"name", "app_version", "date", "notes", "files": [{"path", "text"}]}]}`,
-//! where the files are the program's recipe and its pins. `notice` and `app-updates` (root) keep
+//! where the files are the program's recipe and, for Firefox, its pins. `notice` and `app-updates` (root) keep
 //! an accepted set in `<state>/app-updates/<serial>/`, where Recipe finds it. Nothing here
 //! downloads or installs the program: the person does, with `recipe --system update NAME`.
 //!
@@ -27,8 +30,19 @@ use std::path::{Path, PathBuf};
 
 use crate::release::{Installed, Manifest, State, Verified};
 
-/// The only programs an app update may change (the owner, 2026-12-21). Recipe has the same list.
-pub const NAMES: [&str; 1] = ["firefox"];
+/// The only programs an app update may change (the owner, 2026-12-21 and 2026-12-22). Recipe has
+/// the same list.
+pub const NAMES: [&str; 9] = [
+    "firefox",
+    "recab",
+    "recab-gui",
+    "recagent",
+    "recboot",
+    "recipe",
+    "recmcp",
+    "recupdate",
+    "updater-gui",
+];
 /// The record beside the recipe files. Recipe reads it too (`tools/recipe/src/sources.rs`).
 const RECORD: &str = "update.json";
 /// A recipe file is a few KiB, and the whole channel file is at most 64.
@@ -47,6 +61,9 @@ struct Published {
     date: String,
     #[serde(default)]
     notes: String,
+    /// The oldest release it runs on, when that is not the one the channel names.
+    #[serde(default)]
+    min_serial: Option<u64>,
     files: Vec<PublishedFile>,
 }
 
@@ -74,11 +91,22 @@ struct App {
 struct Record {
     schema: u32,
     os: String,
+    /// The release of this computer the set is kept for.
     serial: u64,
+    /// The release the channel named; 0 in a record from before this was kept, which is `serial`.
+    #[serde(default)]
+    channel: u64,
     number: u64,
     /// The release key that signed the channel this came from.
     signer: String,
     apps: Vec<App>,
+}
+
+impl Record {
+    /// Its place in the order of sets: `number` counts again from 1 with each release.
+    fn place(&self) -> (u64, u64) {
+        (self.channel.max(self.serial), self.number)
+    }
 }
 
 /// A checked set from the channel: its record and the files' texts by name.
@@ -131,7 +159,10 @@ fn check_app(app: Published) -> Result<(App, BTreeMap<String, String>)> {
                 && app.notes.bytes().all(|b| b.is_ascii_graphic())),
         "the notes of {name} are not an https address"
     );
-    let wanted = ["rhai", "pins"].map(|kind| format!("{name}.{kind}"));
+    // A tool's recipe names no packages, so it has no pins file, and its version is the tool's.
+    let tool = name != "firefox";
+    let kinds: &[&str] = if tool { &["rhai"] } else { &["rhai", "pins"] };
+    let wanted: Vec<String> = kinds.iter().map(|kind| format!("{name}.{kind}")).collect();
     let mut texts = BTreeMap::new();
     for file in app.files {
         ensure!(
@@ -152,13 +183,17 @@ fn check_app(app: Published) -> Result<(App, BTreeMap<String, String>)> {
     for file in &wanted {
         ensure!(texts.contains_key(file), "{name} brings no {file}");
     }
-    let version = texts[&wanted[1]]
-        .lines()
-        .find_map(|line| line.strip_prefix("version "))
-        .map(str::trim)
-        .filter(|version| plain(version))
-        .with_context(|| format!("{} has no version line", wanted[1]))?
-        .to_owned();
+    let version = if tool {
+        app.app_version.clone()
+    } else {
+        texts[&wanted[1]]
+            .lines()
+            .find_map(|line| line.strip_prefix("version "))
+            .map(str::trim)
+            .filter(|version| plain(version))
+            .with_context(|| format!("{} has no version line", wanted[1]))?
+            .to_owned()
+    };
     let files = texts
         .iter()
         .map(|(file, text)| (file.clone(), sha256(text.as_bytes())))
@@ -175,8 +210,15 @@ fn check_app(app: Published) -> Result<(App, BTreeMap<String, String>)> {
 }
 
 /// Read the `app_updates` of a verified channel file. All of it counts or nothing does, but
-/// for programs that are not in [`NAMES`], which are left out and named in `notes`.
-fn read_set(value: &Value, m: &Manifest, signer: &str, notes: &mut Vec<String>) -> Result<Set> {
+/// for programs that are not in [`NAMES`], which are left out and named in `notes`, and those
+/// that need a newer release than `serial`, the installed one, which come with that release.
+fn read_set(
+    value: &Value,
+    m: &Manifest,
+    serial: u64,
+    signer: &str,
+    notes: &mut Vec<String>,
+) -> Result<Set> {
     let section: Section =
         serde_json::from_value(value.clone()).context("app_updates cannot be read")?;
     ensure!(section.number > 0, "app_updates has no number");
@@ -184,7 +226,8 @@ fn read_set(value: &Value, m: &Manifest, signer: &str, notes: &mut Vec<String>) 
         record: Record {
             schema: 1,
             os: m.os.clone(),
-            serial: m.serial,
+            serial,
+            channel: m.serial,
             number: section.number,
             signer: signer.to_owned(),
             apps: Vec::new(),
@@ -207,6 +250,9 @@ fn read_set(value: &Value, m: &Manifest, signer: &str, notes: &mut Vec<String>) 
         let name = name.to_owned();
         let app: Published =
             serde_json::from_value(value).with_context(|| format!("{name} cannot be read"))?;
+        if app.min_serial.unwrap_or(m.serial) > serial {
+            continue;
+        }
         let (app, texts) = check_app(app)?;
         set.record.apps.push(app);
         set.texts.extend(texts);
@@ -225,13 +271,15 @@ fn kept(serial: u64) -> Option<Record> {
 fn follows(set: &Record, kept: Option<&Record>) -> Result<()> {
     let Some(kept) = kept else { return Ok(()) };
     ensure!(
-        set.number >= kept.number,
-        "refused the channel's app updates: their number {} is lower than {}, which this computer had before",
+        set.place() >= kept.place(),
+        "refused the channel's app updates: their number {} (release {}) is lower than {} (release {}), which this computer had before",
         set.number,
-        kept.number
+        set.place().0,
+        kept.number,
+        kept.place().0
     );
     ensure!(
-        set.number > kept.number || set.apps == kept.apps,
+        set.place() > kept.place() || set.apps == kept.apps,
         "refused the channel's app updates: number {} is here already with other content",
         set.number
     );
@@ -249,14 +297,15 @@ pub fn offer(
         kept: kept(installed.serial).filter(|kept| !trust.is_withdrawn(&kept.signer)),
         ..Offer::default()
     };
-    // They belong to the release the channel names; a newer release brings its own programs.
-    let Some(value) = m.app_updates.as_ref().filter(|_| m.serial == installed.serial) else {
+    let Some(value) = m.app_updates.as_ref().filter(|_| m.serial >= installed.serial) else {
         return offer;
     };
-    let set = read_set(value, m, signer, &mut offer.notes)
+    let set = read_set(value, m, installed.serial, signer, &mut offer.notes)
         .context("refused the channel's app updates")
         .and_then(|set| follows(&set.record, offer.kept.as_ref()).map(|()| set));
     match set {
+        // Nothing for this older release: what is kept for it stays.
+        Ok(set) if m.serial > installed.serial && set.record.apps.is_empty() => {}
         Ok(set) => offer.set = Some(set),
         Err(error) => {
             offer.refused = true;
@@ -312,7 +361,7 @@ impl Offer {
         let same = |set: &Set| {
             self.kept
                 .as_ref()
-                .is_some_and(|kept| kept.number == set.record.number)
+                .is_some_and(|kept| kept.place() == set.record.place())
         };
         match &self.set {
             Some(set) => listed(Some(&set.record), state, same(set)),
@@ -341,6 +390,8 @@ pub fn kept_json(installed: &Installed, state: &State) -> Value {
 fn title(name: &str) -> &str {
     match name {
         "firefox" => "Firefox",
+        "recab-gui" => "The Recab app",
+        "updater-gui" => "The Updater app",
         name => name,
     }
 }
@@ -354,7 +405,7 @@ pub fn notices(installed: &Installed, state: &State) -> Vec<(String, String, Str
                 format!("{} {}", app.name, app.version),
                 format!("{text} is available"),
                 format!(
-                    "Update it in the Recipe app, or run recipe --system update {} as root.",
+                    "Update it by itself in the Recipe app, or run recipe --system update {} as root.",
                     app.name
                 ),
             )
@@ -408,7 +459,8 @@ pub fn forget_withdrawn() -> Result<()> {
             let names: Vec<&str> = record.apps.iter().map(|app| app.name.as_str()).collect();
             eprintln!(
                 "recupdate: dropped the app updates kept for serial {}: the release key {} that signed them was withdrawn. \
-                 A program already installed from them stays ({}); `recipe --system install NAME` puts the release's own copy back",
+                 A program already installed from them stays ({}): `recipe --system install firefox` puts the release's own Firefox back, \
+                 and a rec* tool stays until its next update or system release",
                 record.serial,
                 record.signer,
                 names.join(", ")
@@ -440,7 +492,7 @@ pub fn store(channel: &Verified, installed: &Installed) -> Result<()> {
     let kept = kept(set.record.serial);
     follows(&set.record, kept.as_ref())?;
     let intact = kept.as_ref().is_some_and(|kept| {
-        kept.number == set.record.number
+        kept.place() == set.record.place()
             && kept.signer == set.record.signer
             && kept.apps.iter().flat_map(|app| &app.files).all(|(file, sha)| {
                 fs::read(place.join(file)).is_ok_and(|bytes| sha256(&bytes) == *sha)
@@ -524,7 +576,7 @@ pub fn run(json: bool) -> Result<()> {
             println!(
                 "{}",
                 if newer {
-                    "A newer system release is available; app updates belong to the newest release, so update the system first"
+                    "No app update for this release that is not installed already; a newer system release is available and brings its own"
                 } else {
                     "No app update that is not installed already"
                 }
