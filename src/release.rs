@@ -177,7 +177,8 @@ pub struct Verified {
     /// The channel itself was fetched over plain http (a local or test channel), so its
     /// archives may be too.
     pub plain_http: bool,
-    /// "checked" or "unchecked": whether the online list of withdrawn keys was checked.
+    /// "checked" or "unchecked": whether the online list of withdrawn keys was checked;
+    /// "no-root-key": no such list can apply to this system.
     pub revocations: &'static str,
     /// The date of the list of withdrawn keys this run used.
     pub list_date: String,

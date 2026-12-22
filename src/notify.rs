@@ -58,7 +58,7 @@ fn warn(report: &serde_json::Value) -> Result<()> {
             "The update channel could not be verified",
             &format!(
                 "{error}. Updates are not shown until this is solved; see {}",
-                crate::trust::CHANNEL_HELP_URL
+                crate::trust::channel_help_url()
             ),
         )?;
     } else if let Some(reason) = channel["stale"]["reason"].as_str() {

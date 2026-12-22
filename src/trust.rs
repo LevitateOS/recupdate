@@ -26,8 +26,19 @@ pub const DEFAULT_REVOCATION_URL: &str =
     "https://raw.githubusercontent.com/LevitateOS/releases/main/channels/revoked.json";
 /// Per OS: the newest `issued` of a channel this machine accepted, and its signer.
 const CHANNEL_SEEN: &str = "channel-seen.json";
-/// Where the user reads what a stale channel means and how to check the current release.
-pub const CHANNEL_HELP_URL: &str = "https://levitateos.org/security/channel";
+const NO_ROOT_KEY: &str =
+    "this system has no root key, so it cannot refuse a withdrawn release key";
+
+/// Where the user reads what a stale channel means and how to check the current release, on
+/// this OS's part of the site.
+pub fn channel_help_url() -> String {
+    let site = match crate::release::os_release().map(|os| os.id).as_deref() {
+        Ok("emberos") => "/ember",
+        Ok("acornos") => "/acorn",
+        _ => "",
+    };
+    format!("https://levitateos.org{site}/security/channel")
+}
 /// How far in the future an `issued` date may be before it counts as the clock's fault.
 const CLOCK_SLACK_SECS: i64 = 86_400;
 
@@ -211,11 +222,14 @@ pub struct Trust {
 }
 
 impl Trust {
+    /// "checked", "unchecked", or "no-root-key": no list of withdrawn keys can apply.
     pub fn revocations(&self) -> &'static str {
-        if self.checked {
+        if !self.checked {
+            "unchecked"
+        } else if self.keys.iter().any(|k| k.root) {
             "checked"
         } else {
-            "unchecked"
+            "no-root-key"
         }
     }
 
@@ -233,6 +247,9 @@ impl Trust {
 
     /// The line that says which list a run used.
     pub fn list_line(&self) -> String {
+        if self.revocations() == "no-root-key" {
+            return NO_ROOT_KEY.to_owned();
+        }
         format!(
             "checked against the list of withdrawn release keys dated {}",
             self.list_date
@@ -376,9 +393,7 @@ pub fn load(need: Need) -> Result<Trust> {
     } else if !keys.iter().any(|k| k.root) {
         // Only a root key can make a list count, so no published list can apply here.
         checked = true;
-        notes.push(
-            "this base carries no root key, so no list of withdrawn keys can apply to it".to_owned(),
-        );
+        notes.push(NO_ROOT_KEY.to_owned());
     } else {
         let url = revocation_url();
         let fetched = crate::net::get_bounded(&url, CHANNEL_FILE_LIMIT).and_then(|bytes| {
@@ -552,7 +567,8 @@ impl Freshness {
 fn stale_message(reason: &str, issued: Option<i64>, expires: Option<i64>, expired: bool) -> String {
     let tail = format!(
         "Newer releases may be hidden from this computer. If this computer's clock is wrong, fix it first. \
-         Otherwise see {CHANNEL_HELP_URL} for the current release and how to check it."
+         Otherwise see {} for the current release and how to check it.",
+        channel_help_url()
     );
     match (expired, issued, expires) {
         (true, Some(issued), Some(expires)) => format!(

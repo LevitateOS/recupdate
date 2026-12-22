@@ -17,7 +17,7 @@ window and decides nothing: recab, the mutable updater and the apps call it. Des
 | `recupdate after-update` | root, at boot | Once per installed release: run `recipe --system check-libraries --json` and write `after-update.json` (below). Does nothing when `checked-serial` already names the installed serial and the release is complete. It also brings `available.json` up to date with what is installed now, without the network. Never fails: a check that could not run is written into the file and tried again at the next boot. |
 | `recupdate apply [--json]` | root | Install the channel's release on a mutable installation (below). Refuses an A/B installation and names `recab update`. |
 
-`check --json` prints `{"schema":1,"os":…,"installed":{"version","serial"},"available":null | {…},"interrupted":null | {"version","serial"},"automatic":true | false,"checked_at":…,"channel":{"issued","expires","signer","stale":null | {"reason","since","message"}},"revocations":"checked" | "unchecked","revocation_list":{"date","notes":[…]},"app_updates":[{"name","app_version","date","notes","stored"}],"app_update_notes":[…]}`.
+`check --json` prints `{"schema":1,"os":…,"installed":{"version","serial"},"available":null | {…},"interrupted":null | {"version","serial"},"automatic":true | false,"checked_at":…,"channel":{"issued","expires","signer","stale":null | {"reason","since","message"}},"revocations":"checked" | "unchecked" | "no-root-key","revocation_list":{"date","notes":[…]},"app_updates":[{"name","app_version","date","notes","stored"}],"app_update_notes":[…]}`.
 `available` is `{"version","serial","date","notes","download_bytes","unfinished":[…]}`; `unfinished`
 is empty for a newer release. `channel` is null when the channel could not be reached and the answer is
 about the partly installed release in the cache (below).
@@ -101,7 +101,8 @@ date of the list they used. A 404 never counts as "no list" on a base that carri
 root key: the published list must exist there, so a missing one means it was removed and
 the online check counts as not made. A base whose keys folder holds no `*.root.pub`
 cannot verify any list, so the online check
-counts as made without a fetch, and `revocation_list.notes` says that no list can apply.
+counts as made without a fetch, `revocations` is `"no-root-key"`, and
+`revocation_list.notes` says that no list can apply.
 A signature by a withdrawn key is refused with its name, the list's date and the reason;
 `--trust-revoked-key NAME` or `RECUPDATE_TRUST_REVOKED_KEY=NAME` accepts that one key, with a
 warning on every use.
