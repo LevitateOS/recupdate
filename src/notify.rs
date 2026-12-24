@@ -198,7 +198,13 @@ pub fn run() -> Result<()> {
         ("the updater", "recupdate apply")
     };
     let installed = crate::release::installed()?;
-    let state = crate::release::state(&installed);
+    let state = if crate::after_update::is_checked_matching_receipt(installed.serial)
+        && !crate::app_updates::has_kept(installed.serial)
+    {
+        crate::release::State::completed()
+    } else {
+        crate::release::state(&installed)
+    };
     if let Err(error) = app_updates(&installed, &state) {
         eprintln!("recupdate: notify-user: the app update was not shown: {error:#}");
     }

@@ -321,7 +321,7 @@ pub fn load_channel(need: crate::trust::Need) -> Result<Verified> {
 }
 
 /// What Recipe says of the installed release (`recipe --system release-state`).
-#[derive(Deserialize)]
+#[derive(Deserialize, Default)]
 pub struct State {
     /// The packages still of an earlier release: the base is this release's, they are not.
     pub unfinished: Vec<String>,
@@ -333,6 +333,15 @@ pub struct State {
     pub apps: std::collections::BTreeMap<String, String>,
     schema_version: u32,
     serial: Option<u64>,
+}
+
+impl State {
+    pub fn completed() -> Self {
+        Self {
+            complete: true,
+            ..Default::default()
+        }
+    }
 }
 
 /// How much of the installed release the booted root holds. A Recipe that cannot say counts as

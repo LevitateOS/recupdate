@@ -93,16 +93,64 @@ pub fn run() -> Result<()> {
     Ok(())
 }
 
+const RECEIPT_PATH: &str = "/usr/lib/recipe/system.json";
+
+/// Stamp of the system receipt (`dev:ino:len:mtime_sec:mtime_nsec`) so boots
+/// and logins can confirm `/usr/lib/recipe/system.json` is unchanged in one
+/// `stat()` instead of spawning `recipe --system release-state`.
+fn receipt_stamp() -> Option<String> {
+    use std::os::unix::fs::MetadataExt;
+    let meta = fs::metadata(RECEIPT_PATH).ok()?;
+    Some(format!(
+        "{}:{}:{}:{}:{}",
+        meta.dev(),
+        meta.ino(),
+        meta.len(),
+        meta.mtime(),
+        meta.mtime_nsec()
+    ))
+}
+
 /// Whether the release of this serial is complete and its check ran ([`CHECKED_SERIAL`]).
+/// Accepts both the new `<serial> <receipt_stamp>` format and the legacy `<serial>` format.
 pub fn is_checked(serial: u64) -> bool {
-    fs::read_to_string(crate::check::state_dir().join(CHECKED_SERIAL))
-        .ok()
-        .and_then(|text| text.trim().parse::<u64>().ok())
-        == Some(serial)
+    let Ok(text) = fs::read_to_string(crate::check::state_dir().join(CHECKED_SERIAL)) else {
+        return false;
+    };
+    let mut parts = text.split_whitespace();
+    let Some(saved_serial) = parts.next().and_then(|s| s.parse::<u64>().ok()) else {
+        return false;
+    };
+    if saved_serial != serial {
+        return false;
+    }
+    match parts.next() {
+        Some(saved_stamp) => receipt_stamp().as_deref() == Some(saved_stamp),
+        None => true,
+    }
+}
+
+/// Fast path for `after-update` and `notify-user`: true when `checked-serial`
+/// matches both `serial` and the current receipt's `stat()` identity.
+pub fn is_checked_matching_receipt(serial: u64) -> bool {
+    let Ok(text) = fs::read_to_string(crate::check::state_dir().join(CHECKED_SERIAL)) else {
+        return false;
+    };
+    let mut parts = text.split_whitespace();
+    let Some(saved_serial) = parts.next().and_then(|s| s.parse::<u64>().ok()) else {
+        return false;
+    };
+    let Some(saved_stamp) = parts.next() else {
+        return false;
+    };
+    saved_serial == serial && receipt_stamp().as_deref() == Some(saved_stamp)
 }
 
 fn check() -> Result<()> {
     let installed = crate::release::installed()?;
+    if is_checked_matching_receipt(installed.serial) {
+        return Ok(());
+    }
     let state = crate::release::state(&installed);
     let complete = state.unfinished.is_empty();
     // The other root of an A/B pair can hold the same release and be complete while this one
@@ -135,7 +183,11 @@ fn check() -> Result<()> {
         bail!("{error}; it runs again at the next boot");
     }
     if complete {
-        crate::util::write_atomic(&checked, format!("{}\n", report.serial).as_bytes(), 0o644)?;
+        let body = match receipt_stamp() {
+            Some(stamp) => format!("{} {stamp}\n", report.serial),
+            None => format!("{}\n", report.serial),
+        };
+        crate::util::write_atomic(&checked, body.as_bytes(), 0o644)?;
     } else if checked.exists() {
         fs::remove_file(&checked).with_context(|| format!("removing {}", checked.display()))?;
     }
