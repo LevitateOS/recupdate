@@ -416,7 +416,7 @@ replace; refusing to change the files the system runs from",
                         Some(&keymap),
                     ) {
                         Ok(true) => {
-                            fs::rename(&tailored, &dest).with_context(|| {
+                            target_root::rename_durable(&tailored, &dest).with_context(|| {
                                 format!("installing tailored {}", dest.display())
                             })?;
                             continue;
