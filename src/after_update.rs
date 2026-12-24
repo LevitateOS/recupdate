@@ -151,6 +151,8 @@ fn check() -> Result<()> {
     if is_checked_matching_receipt(installed.serial) {
         return Ok(());
     }
+    // From before the state is read, so a change while this runs counts as one after it.
+    let stamp = receipt_stamp();
     let state = crate::release::state(&installed);
     let complete = state.unfinished.is_empty();
     // The other root of an A/B pair can hold the same release and be complete while this one
@@ -183,7 +185,9 @@ fn check() -> Result<()> {
         bail!("{error}; it runs again at the next boot");
     }
     if complete {
-        let body = match receipt_stamp() {
+        // No stamp for a release with something left to finish other than a package (an
+        // interrupted apply, a cache): then Recipe is asked at every login, which says so.
+        let body = match stamp.filter(|_| state.complete) {
             Some(stamp) => format!("{} {stamp}\n", report.serial),
             None => format!("{}\n", report.serial),
         };

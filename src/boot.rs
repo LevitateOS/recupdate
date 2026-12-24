@@ -158,7 +158,7 @@ fn loader_with_default(text: Option<&str>, entry: &str) -> String {
                 .filter(|line| !key_value(line).is_some_and(|(key, _)| key == "default"))
                 .map(str::to_string),
         ),
-        None => lines.extend(["timeout 0".to_string(), "editor 0".to_string()]),
+        None => lines.extend(["timeout 1".to_string(), "editor 0".to_string()]),
     }
     lines.join("\n") + "\n"
 }
@@ -388,11 +388,10 @@ replace; refusing to change the files the system runs from",
             );
         }
 
-        let encrypted = root_encrypted()?;
         let files = unpack(folder, manifest)?;
         // An encrypted root refuses a release whose initramfs cannot unlock
         // it before anything is written: the system would not boot.
-        if encrypted && !allow_initramfs_without_unlock {
+        if root_encrypted()? && !allow_initramfs_without_unlock {
             recinit::installed::check_luks_unlock_initramfs(&files.dir.join(INITRD_FILE)).map_err(
                 |err| {
                     anyhow!(
@@ -415,7 +414,6 @@ replace; refusing to change the files the system runs from",
                         &src,
                         &tailored,
                         Some(&keymap),
-                        encrypted,
                     ) {
                         Ok(true) => {
                             fs::rename(&tailored, &dest).with_context(|| {

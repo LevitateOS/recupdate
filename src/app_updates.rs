@@ -396,11 +396,12 @@ fn title(name: &str) -> &str {
     }
 }
 
-/// `(key, title, body)` of a notification for each kept update that is not installed.
+/// Whether app updates were kept back when release `serial` was installed.
 pub fn has_kept(serial: u64) -> bool {
     kept(serial).is_some()
 }
 
+/// `(key, title, body)` of a notification for each kept update that is not installed.
 pub fn notices(installed: &Installed, state: &State) -> Vec<(String, String, String)> {
     pending(kept(installed.serial).as_ref(), state)
         .map(|app| {
