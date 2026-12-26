@@ -1,5 +1,10 @@
 #!/bin/sh
-# Installed as /etc/periodic/daily/recupdate-notice. Writes the notice only; never downloads a release.
+# Installed as /etc/periodic/hourly/recupdate-notice. Writes the notice only; never downloads a release.
+# Once a day: BusyBox's crond never makes up for a missed time, so a daily job would never run on a
+# computer that is off at night.
+stamp=/var/lib/recupdate/notice.stamp
+[ -z "$(find "$stamp" -mmin -1440 2>/dev/null)" ] || exit 0
 # Spread the load: wait a random time of up to one hour.
 sleep "$(( $(od -An -N2 -tu2 /dev/urandom | tr -d ' ') % 3600 ))"
-exec /usr/bin/recupdate notice
+/usr/bin/recupdate notice || exit
+mkdir -p "${stamp%/*}" && touch "$stamp"

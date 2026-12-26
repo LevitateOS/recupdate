@@ -270,7 +270,8 @@ system's.
 
 `dist/` holds the service files the images install: `recupdate-notice.service` and
 `.timer` (systemd, daily, up to 1 hour random delay, persistent),
-`recupdate-notice.periodic` (for `/etc/periodic/daily/recupdate-notice` on OpenRC),
+`recupdate-notice.periodic` (for `/etc/periodic/hourly/recupdate-notice` on OpenRC: it checks when
+the last check, `/var/lib/recupdate/notice.stamp`, is a day old),
 `recupdate-after-update.service` (systemd, enabled by a link under
 `/usr/lib/systemd/system/multi-user.target.wants/`, so the base carries it),
 `recupdate-after-update.openrc` (for `/etc/init.d/recupdate-after-update` in the `default`
