@@ -7,6 +7,7 @@ use anyhow::{bail, Context, Result};
 use std::fs;
 use std::path::PathBuf;
 use std::process::Command;
+use std::time::{Duration, Instant};
 
 fn memory_dir() -> PathBuf {
     let base = std::env::var_os("XDG_STATE_HOME")
@@ -208,6 +209,17 @@ pub fn run() -> Result<()> {
     if let Err(error) = app_updates(&installed, &state) {
         eprintln!("recupdate: notify-user: the app update was not shown: {error:#}");
     }
+    // Asked here too: the report may be from before the last start.
+    if crate::check::restart_needed() == Some(true) {
+        if let Err(error) = notify_once(
+            &memory_dir().join("last-restart"),
+            &installed.serial.to_string(),
+            &format!("{name} {} is installed", installed.version),
+            "Restart the computer, so that the updated kernel and services run.",
+        ) {
+            eprintln!("recupdate: notify-user: the restart notice was not shown: {error:#}");
+        }
+    }
     let newer = report["available"]["serial"]
         .as_u64()
         .filter(|serial| *serial > installed.serial);
@@ -245,20 +257,23 @@ pub fn run() -> Result<()> {
 }
 
 fn send(title: &str, body: &str) -> Result<()> {
-    let status = if crate::util::which("notify-send").is_some() {
-        Command::new("notify-send")
-            .args([
+    // At a login the desktop may not show notifications yet: try again for a while.
+    let end = Instant::now() + Duration::from_secs(30);
+    loop {
+        let mut command = if crate::util::which("notify-send").is_some() {
+            let mut command = Command::new("notify-send");
+            command.args([
                 "-a",
                 "recupdate",
                 "-i",
                 "system-software-update",
                 title,
                 body,
-            ])
-            .status()
-    } else if crate::util::which("gdbus").is_some() {
-        Command::new("gdbus")
-            .args([
+            ]);
+            command
+        } else if crate::util::which("gdbus").is_some() {
+            let mut command = Command::new("gdbus");
+            command.args([
                 "call",
                 "--session",
                 "--dest",
@@ -275,15 +290,24 @@ fn send(title: &str, body: &str) -> Result<()> {
                 "[]",
                 "{}",
                 "-1",
-            ])
-            .stdout(std::process::Stdio::null())
-            .status()
-    } else {
-        bail!("neither notify-send nor gdbus is installed; cannot show the notification");
-    };
-    let status = status.context("running the notification program")?;
-    if !status.success() {
-        bail!("the notification program failed ({status})");
+            ]);
+            command
+        } else {
+            bail!("neither notify-send nor gdbus is installed; cannot show the notification");
+        };
+        let output = command
+            .output()
+            .context("running the notification program")?;
+        if output.status.success() {
+            return Ok(());
+        }
+        if Instant::now() >= end {
+            bail!(
+                "the notification program failed ({}): {}",
+                output.status,
+                String::from_utf8_lossy(&output.stderr).trim()
+            );
+        }
+        std::thread::sleep(Duration::from_millis(500));
     }
-    Ok(())
 }

@@ -34,7 +34,7 @@ use std::path::{Path, PathBuf};
 
 use crate::release::{Installed, Manifest, State, Verified};
 
-/// The only programs an app update may change (the owner, 2026-12-21, 2026-12-22 and 2026-12-26).
+/// The only programs an app update may change.
 /// Recipe has the same list.
 pub const NAMES: [&str; 13] = [
     "firefox",

@@ -5,7 +5,8 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 authors.workspace = true
-description = "Checks the signed release channel and fetches releases for LevitateOS and AcornOS"
+description = "Finds, verifies and installs signed releases of LevitateOS, EmberOS and AcornOS"
+repository = "https://github.com/LevitateOS/recupdate"
 
 [[bin]]
 name = "recupdate"

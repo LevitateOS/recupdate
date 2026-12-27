@@ -93,7 +93,9 @@ impl TrustedKey {
 }
 
 pub fn keys_dir() -> PathBuf {
-    crate::util::env_path("RECUPDATE_KEYS_DIR", DEFAULT_KEYS_DIR)
+    crate::util::env_source("RECUPDATE_KEYS_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(DEFAULT_KEYS_DIR))
 }
 
 fn decode_b64(text: &[u8]) -> Result<Vec<u8>> {
@@ -298,9 +300,8 @@ impl Trust {
 }
 
 pub fn revocation_url() -> String {
-    std::env::var("RECUPDATE_REVOCATION_URL")
-        .ok()
-        .filter(|v| !v.is_empty())
+    crate::util::env_source("RECUPDATE_REVOCATION_URL")
+        .and_then(|v| v.into_string().ok())
         .unwrap_or_else(|| DEFAULT_REVOCATION_URL.to_owned())
 }
 
@@ -527,6 +528,9 @@ pub fn load(need: Need) -> Result<Trust> {
 /// The `channel` object of a channel file (only `stable.json` carries it).
 #[derive(Deserialize, Clone)]
 pub struct ChannelInfo {
+    /// `stable`; a channel object that names another channel is refused.
+    #[serde(default)]
+    pub name: Option<String>,
     #[serde(default)]
     pub issued: String,
     #[serde(default)]

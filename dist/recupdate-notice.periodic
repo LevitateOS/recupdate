@@ -6,5 +6,9 @@ stamp=/var/lib/recupdate/notice.stamp
 [ -z "$(find "$stamp" -mmin -1440 2>/dev/null)" ] || exit 0
 # Spread the load: wait a random time of up to one hour.
 sleep "$(( $(od -An -N2 -tu2 /dev/urandom | tr -d ' ') % 3600 ))"
-/usr/bin/recupdate notice || exit
+# Its lines go to the system log: crond keeps none of a job's output.
+lines=$(/usr/bin/recupdate notice --retry 2>&1)
+status=$?
+[ -z "$lines" ] || printf '%s\n' "$lines" | logger -t recupdate -p daemon.info
+[ "$status" -eq 0 ] || exit "$status"
 mkdir -p "${stamp%/*}" && touch "$stamp"

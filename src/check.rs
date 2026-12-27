@@ -85,6 +85,33 @@ fn set_support(report: &mut Value, os: &crate::release::OsRelease) {
     report["support_state"] = json!(support_state(os));
 }
 
+/// Whether what runs is from before the installed release: on a system without A/B, the
+/// release record was put in place, or its update finished (both set its change time), after
+/// this start of the computer (`btime`). `None` on an A/B system, where recab says when to restart, while an apply has
+/// not finished, and when either time cannot be read.
+pub fn restart_needed() -> Option<bool> {
+    use std::os::unix::fs::MetadataExt;
+    if crate::boot::ab_fact().ok()?.is_some() || !interrupted().is_null() {
+        return None;
+    }
+    let placed = std::fs::metadata(crate::release::record_path()).ok()?.ctime();
+    let stat = std::fs::read_to_string("/proc/stat").ok()?;
+    let started: i64 = stat
+        .lines()
+        .find_map(|line| line.strip_prefix("btime "))?
+        .trim()
+        .parse()
+        .ok()?;
+    Some(placed > started)
+}
+
+/// What `check` and `notice` say while a restart is due.
+fn restart_line(needed: Option<bool>) -> Option<&'static str> {
+    (needed == Some(true)).then_some(
+        "The system was updated after this computer started: restart it, so that the updated kernel and services run.",
+    )
+}
+
 /// The support warning line for a support state, if it calls for one.
 pub fn support_line(state: Option<&str>, end: &str) -> Option<String> {
     let verb = match state? {
@@ -185,6 +212,7 @@ fn build_report(
         "installed": { "version": installed.version, "serial": installed.serial },
         "available": available,
         "interrupted": interrupted(),
+        "restart_needed": restart_needed(),
         "automatic": automatic,
         "support_end": support_days_left(os).and_then(|_| os.support_end.clone()),
         "support_state": support_state(os),
@@ -241,6 +269,7 @@ pub fn refresh(installed: &crate::release::Installed, state: &crate::release::St
     }
     report["installed"] = json!({ "version": installed.version, "serial": installed.serial });
     report["interrupted"] = interrupted();
+    report["restart_needed"] = json!(restart_needed());
     report["app_updates"] = crate::app_updates::kept_json(installed, state);
     // The kept report's support state, refreshed like the installed
     // release: os-release is local, and the line may have ended since
@@ -267,6 +296,7 @@ fn rejected_report(
         "installed": { "version": installed.version, "serial": installed.serial },
         "available": null,
         "interrupted": interrupted(),
+        "restart_needed": restart_needed(),
         "automatic": automatic,
         "support_end": support_days_left(os).and_then(|_| os.support_end.clone()),
         "support_state": support_state(os),
@@ -295,6 +325,9 @@ pub fn check(json: bool) -> Result<()> {
                     }
                 }
                 if let Some(line) = interrupted_line(&interrupted()) {
+                    println!("{line}");
+                }
+                if let Some(line) = restart_line(restart_needed()) {
                     println!("{line}");
                 }
             }
@@ -333,42 +366,74 @@ pub fn check(json: bool) -> Result<()> {
             eprintln!("recupdate: {}", note.as_str().unwrap_or(""));
         }
         print_app_update_notes(&report);
-        let installed = &report["installed"];
         if let Some(line) = interrupted_line(&report["interrupted"]) {
             println!("{line}");
         }
-        match report["available"].as_object() {
-            Some(a) if a["serial"] == installed["serial"] => println!(
-                "{} {} is partly installed; these still have to be updated: {}. Run `{}` as root to finish it",
-                report["os"].as_str().unwrap_or(""),
-                a["version"].as_str().unwrap_or(""),
-                a["unfinished"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .filter_map(Value::as_str)
-                    .collect::<Vec<_>>()
-                    .join(", "),
-                if crate::boot::ab_fact().ok().flatten().is_some() { "recab update" } else { "recupdate apply" }
-            ),
-            Some(a) => println!(
-                "{} {} is available (installed: {}); download {} MiB for the system itself, and the programs that changed while it installs",
-                report["os"].as_str().unwrap_or(""),
-                a["version"].as_str().unwrap_or(""),
-                installed["version"].as_str().unwrap_or(""),
-                a["download_bytes"].as_u64().unwrap_or(0) / (1024 * 1024)
-            ),
+        match release_line(&report) {
+            Some(line) => println!("{line}"),
             None => println!(
                 "{} {} is up to date",
                 report["os"].as_str().unwrap_or(""),
-                installed["version"].as_str().unwrap_or("")
+                report["installed"]["version"].as_str().unwrap_or("")
             ),
         }
         for line in crate::app_updates::lines(&report) {
             println!("{line}");
         }
+        if let Some(line) = restart_line(report["restart_needed"].as_bool()) {
+            println!("{line}");
+        }
     }
     Ok(())
+}
+
+/// What `check` says of a report's `available`: a newer release, or the installed one that is
+/// only partly installed.
+fn release_line(report: &Value) -> Option<String> {
+    let a = report["available"].as_object()?;
+    let installed = &report["installed"];
+    let os = report["os"].as_str().unwrap_or("");
+    let version = a["version"].as_str().unwrap_or("");
+    Some(if a["serial"] == installed["serial"] {
+        format!(
+            "{os} {version} is partly installed; these still have to be updated: {}. Run `{}` as root to finish it",
+            a["unfinished"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .collect::<Vec<_>>()
+                .join(", "),
+            if crate::boot::ab_fact().ok().flatten().is_some() { "recab update" } else { "recupdate apply" }
+        )
+    } else {
+        format!(
+            "{os} {version} is available (installed: {}); download {} MiB for the system itself, and the programs that changed while it installs",
+            installed["version"].as_str().unwrap_or(""),
+            a["download_bytes"].as_u64().unwrap_or(0) / (1024 * 1024)
+        )
+    })
+}
+
+/// What `notice` says in the system log: what waits for someone to act.
+fn log_notice(report: &Value) {
+    for line in stale_message(report)
+        .map(str::to_string)
+        .into_iter()
+        .chain(interrupted_line(&report["interrupted"]))
+        .chain(release_line(report))
+        .chain(crate::app_updates::lines(report))
+        .chain(restart_line(report["restart_needed"].as_bool()).map(str::to_string))
+    {
+        eprintln!("recupdate: {line}");
+    }
+}
+
+/// The restart line alone, for a `notice` that could not ask the channel.
+fn log_restart(report: &Value) {
+    if let Some(line) = restart_line(report["restart_needed"].as_bool()) {
+        eprintln!("recupdate: {line}");
+    }
 }
 
 fn print_app_update_notes(report: &Value) {
@@ -408,7 +473,7 @@ fn keep(channel: &mut crate::release::Verified, installed: &crate::release::Inst
     Ok(())
 }
 
-/// `notice`'s exit code when the channel could not be reached (`EX_TEMPFAIL`).
+/// `notice --retry`'s exit code when the channel could not be reached (`EX_TEMPFAIL`).
 const UNREACHED: i32 = 75;
 
 /// Run the check and write `available.json`; the background job of the daily timer.
@@ -420,8 +485,9 @@ const UNREACHED: i32 = 75;
 /// true without any check). A report that cannot be read is left as it is, and a line on
 /// stderr names the file and the fix.
 ///
-/// When the network or the server could not be reached, the job ends with [`UNREACHED`], so that
-/// the timer's unit and the periodic job try again soon instead of a day later.
+/// With `retry`, when the network or the server could not be reached, the job ends with
+/// [`UNREACHED`], so that the timer's unit and the periodic job, which ask for it, try again soon
+/// instead of a day later. Without it, the exit code is 0.
 ///
 /// A check that could not be made is a normal outcome for a background job: the machine is
 /// offline, the channel does not exist yet (404), the system has no release record or no
@@ -433,7 +499,7 @@ const UNREACHED: i32 = 75;
 /// which `notify-user` turns into a notification, and the job still exits 0. A fault of this
 /// machine exits 1: unreadable `/etc/os-release`, a release record that exists but is
 /// damaged, a damaged release key file, a state folder that cannot be written.
-pub fn notice() -> Result<()> {
+pub fn notice(retry: bool) -> Result<()> {
     use crate::release::{self, KeyFileFault};
     let automatic = release::automatic_check(false)?;
     let path = state_dir().join("available.json");
@@ -450,6 +516,8 @@ pub fn notice() -> Result<()> {
             .filter(Value::is_object)
         {
             old["automatic"] = json!(false);
+            old["restart_needed"] = json!(restart_needed());
+            log_restart(&old);
             if let Ok(os) = release::os_release() {
                 set_support(&mut old, &os);
             }
@@ -497,6 +565,7 @@ pub fn notice() -> Result<()> {
             }
             let report = build_report(&os, &installed, &state, &channel, automatic);
             print_app_update_notes(&report);
+            log_notice(&report);
             report
         }
         Err(error) => {
@@ -505,7 +574,9 @@ pub fn notice() -> Result<()> {
             }
             if release::is_rejected(&error) {
                 eprintln!("recupdate: the update channel was refused: {error:#}");
-                rejected_report(&os, &installed, &state, &error, automatic)
+                let report = rejected_report(&os, &installed, &state, &error, automatic);
+                log_restart(&report);
+                report
             } else {
                 eprintln!("recupdate: could not check for an update: {error:#}");
                 // Offline or no channel yet: the old report stays; only the attempt is noted.
@@ -519,13 +590,17 @@ pub fn notice() -> Result<()> {
                     old["automatic"] = json!(automatic);
                     old["attempted_at"] = json!(crate::util::now_rfc3339());
                     old["app_updates"] = crate::app_updates::kept_json(&installed, &state);
+                    old["restart_needed"] = json!(restart_needed());
+                    log_restart(&old);
                     set_support(&mut old, &os);
                     write_report(&old)?;
                 }
-                if matches!(
-                    crate::net::net_error(&error),
-                    Some(crate::net::NetError::Transport { .. })
-                ) {
+                if retry
+                    && matches!(
+                        crate::net::net_error(&error),
+                        Some(crate::net::NetError::Transport { .. })
+                    )
+                {
                     std::process::exit(UNREACHED);
                 }
                 return Ok(());
@@ -533,7 +608,7 @@ pub fn notice() -> Result<()> {
         }
     };
     write_report(&report)?;
-    if unreached {
+    if retry && unreached {
         std::process::exit(UNREACHED);
     }
     Ok(())

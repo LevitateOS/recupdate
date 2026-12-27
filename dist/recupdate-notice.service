@@ -5,7 +5,7 @@ Wants=network-online.target
 
 [Service]
 Type=oneshot
-ExecStart=/usr/bin/recupdate notice
+ExecStart=/usr/bin/recupdate notice --retry
 # Exit 75: the channel could not be reached (right after a resume the network is not up yet).
 RestartForceExitStatus=75
 RestartSec=10min

@@ -44,7 +44,12 @@ pub fn parse_rfc3339(text: &str) -> Option<i64> {
     };
     let mut d = date.split('-');
     let (y, m, day): (i64, i64, i64) = (d.next()?.parse().ok()?, d.next()?.parse().ok()?, d.next()?.parse().ok()?);
-    if d.next().is_some() || !(1..=12).contains(&m) || !(1..=31).contains(&day) {
+    if d.next().is_some() || !(1..=12).contains(&m) {
+        return None;
+    }
+    let next_month = if m == 12 { (y + 1, 1) } else { (y, m + 1) };
+    let length = days_from_civil(next_month.0, next_month.1, 1) - days_from_civil(y, m, 1);
+    if !(1..=length).contains(&day) {
         return None;
     }
     let mut secs = days_from_civil(y, m, day) * 86400;
@@ -139,6 +144,23 @@ pub fn which(name: &str) -> Option<PathBuf> {
                 .map(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
                 .unwrap_or(false)
         })
+}
+
+/// The environment's replacement for where the release keys, the channel, a release's files
+/// or the list of withdrawn keys come from, with one warning line per variable and run.
+pub fn env_source(name: &'static str) -> Option<std::ffi::OsString> {
+    static SAID: std::sync::Mutex<Vec<&str>> = std::sync::Mutex::new(Vec::new());
+    let value = std::env::var_os(name).filter(|v| !v.is_empty())?;
+    if let Ok(mut said) = SAID.lock() {
+        if !said.contains(&name) {
+            said.push(name);
+            eprintln!(
+                "recupdate: warning: using {} from the environment ({name}), not the built-in one",
+                value.to_string_lossy()
+            );
+        }
+    }
+    Some(value)
 }
 
 pub fn env_path(name: &str, default: &str) -> PathBuf {

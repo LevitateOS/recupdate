@@ -447,6 +447,7 @@ boot entry. The update is recorded in {}: run `recupdate apply` again to install
         })?;
 
     report.step(5, "Removing the update record");
+    touch_release_record();
     clear_intent()?;
     refresh_report();
     let boot = match &installed.previous {
@@ -466,6 +467,21 @@ boot entry. The update is recorded in {}: run `recupdate apply` again to install
         ),
     );
     Ok(())
+}
+
+/// Renew the change time of the release record, by setting the mode it already has. An update
+/// finished after a restart does not write the record again, and `check::restart_needed`
+/// compares that time with the start of the computer. A failure is a warning only.
+fn touch_release_record() {
+    let path = crate::release::record_path();
+    if let Err(error) =
+        fs::metadata(&path).and_then(|now| fs::set_permissions(&path, now.permissions()))
+    {
+        eprintln!(
+            "recupdate: warning: a restart may not be announced: {}: {error}",
+            path.display()
+        );
+    }
 }
 
 /// Bring the kept report of the last check, which the apps and the login notice read, up to

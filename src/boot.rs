@@ -149,7 +149,8 @@ fn root_word(cmdline: &str) -> Option<&str> {
         .next_back()
 }
 
-/// loader.conf with `entry` as its only `default`, other lines kept (as recab writes it).
+/// loader.conf with `entry` as its only `default`, other lines kept, and `editor 0` where no
+/// `editor` line says otherwise (as recab writes it).
 fn loader_with_default(text: Option<&str>, entry: &str) -> String {
     let mut lines = vec![format!("default {entry}")];
     match text {
@@ -158,7 +159,10 @@ fn loader_with_default(text: Option<&str>, entry: &str) -> String {
                 .filter(|line| !key_value(line).is_some_and(|(key, _)| key == "default"))
                 .map(str::to_string),
         ),
-        None => lines.extend(["timeout 1".to_string(), "editor 0".to_string()]),
+        None => lines.push("timeout 1".to_string()),
+    }
+    if !lines.iter().any(|line| key_value(line).is_some_and(|(key, _)| key == "editor")) {
+        lines.push("editor 0".to_string());
     }
     lines.join("\n") + "\n"
 }
@@ -404,7 +408,14 @@ replace; refusing to change the files the system runs from",
         let entry_path = self.esp.join(ENTRIES_DIR).join(&entry_name);
         let written = (|| -> Result<()> {
             fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
-            let keymap = recinit::microcode::configured_keymap(Path::new("/"));
+            let options = self.booted.options();
+            // The layout these options ask the prompt for, else the settings'.
+            let keymap = options
+                .split_whitespace()
+                .filter_map(|word| word.strip_prefix("recinit.keymap="))
+                .next_back()
+                .map(str::to_string)
+                .unwrap_or_else(|| recinit::microcode::configured_keymap(Path::new("/")));
             for name in [INITRD_FILE, KERNEL_FILE] {
                 let src = files.dir.join(name);
                 let dest = dir.join(name);
@@ -430,10 +441,8 @@ replace; refusing to change the files the system runs from",
             }
             target_root::sync_dir(&dir)?;
             let text = format!(
-                "title {} {}\nlinux /{dir_name}/{KERNEL_FILE}\ninitrd /{dir_name}/{INITRD_FILE}\noptions {}\n",
-                self.name,
-                manifest.version,
-                self.booted.options()
+                "title {} {}\nlinux /{dir_name}/{KERNEL_FILE}\ninitrd /{dir_name}/{INITRD_FILE}\noptions {options}\n",
+                self.name, manifest.version,
             );
             target_root::write_durable(&entry_path, text.as_bytes(), Some(0o644))
                 .with_context(|| format!("writing {}", entry_path.display()))?;

@@ -93,7 +93,11 @@ enum Cmd {
         json: bool,
     },
     /// Run the check and write available.json (root; run daily by a timer).
-    Notice,
+    Notice {
+        /// Exit 75 when the channel cannot be reached, so that the job is tried again soon.
+        #[arg(long)]
+        retry: bool,
+    },
     /// Send one desktop notification per new serial (run at session start for each user).
     NotifyUser,
     /// Once per installed release, at boot: list the installed packages whose programs need
@@ -141,7 +145,7 @@ fn main() {
             list,
         }),
         Cmd::AppUpdates { json } => app_updates::run(json),
-        Cmd::Notice => check::notice(),
+        Cmd::Notice { retry } => check::notice(retry),
         Cmd::NotifyUser => notify::run(),
         Cmd::AfterUpdate => after_update::run(),
         Cmd::Apply {

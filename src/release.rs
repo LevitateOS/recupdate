@@ -229,8 +229,13 @@ pub struct Installed {
     pub serial: u64,
 }
 
+/// The record of the installed release, which Recipe writes into the base it installs.
+pub fn record_path() -> PathBuf {
+    crate::util::env_path("RECUPDATE_RELEASE_FILE", DEFAULT_RELEASE_FILE)
+}
+
 pub fn installed() -> Result<Installed> {
-    let path = crate::util::env_path("RECUPDATE_RELEASE_FILE", DEFAULT_RELEASE_FILE);
+    let path = record_path();
     let text = fs::read_to_string(&path).with_context(|| {
         format!(
             "cannot read the installed release record {}",
@@ -253,7 +258,7 @@ pub fn installed() -> Result<Installed> {
 }
 
 pub fn channel_url(os_id: &str) -> String {
-    std::env::var("RECUPDATE_CHANNEL_URL").ok().filter(|v| !v.is_empty()).unwrap_or_else(|| {
+    crate::util::env_source("RECUPDATE_CHANNEL_URL").and_then(|v| v.into_string().ok()).unwrap_or_else(|| {
         format!("https://raw.githubusercontent.com/LevitateOS/releases/main/channels/{os_id}/stable.json")
     })
 }
@@ -297,6 +302,12 @@ pub fn load_channel(need: crate::trust::Need) -> Result<Verified> {
     let sig_text = crate::net::get_bounded(&sig_url, CHANNEL_FILE_LIMIT)?;
     let (manifest, signer) =
         verify(&trust, &os, &bytes, &sig_text, &url, &sig_url).context(ChannelRejected)?;
+    if let Some(name) = manifest.channel.as_ref().and_then(|c| c.name.as_deref()) {
+        if name != "stable" {
+            return Err(anyhow::anyhow!("{url} is the channel {name:?}, not stable; refusing it")
+                .context(ChannelRejected));
+        }
+    }
     if manifest.serial < installed.serial {
         return Err(anyhow::anyhow!(
             "the channel's serial {} is lower than the installed serial {}; refusing it",
@@ -422,9 +433,8 @@ pub fn load_next(
 /// The base address of one release's own assets: `RECUPDATE_RELEASE_BASE_URL` (a local test
 /// channel), else the GitHub release `<os>-<serial>` of LevitateOS/releases. Always ends in `/`.
 pub fn release_base_url(os_id: &str, serial: u64) -> String {
-    let mut base = std::env::var("RECUPDATE_RELEASE_BASE_URL")
-        .ok()
-        .filter(|v| !v.is_empty())
+    let mut base = crate::util::env_source("RECUPDATE_RELEASE_BASE_URL")
+        .and_then(|v| v.into_string().ok())
         .unwrap_or_else(|| {
             format!("https://github.com/LevitateOS/releases/releases/download/{os_id}-{serial}/")
         });
@@ -459,18 +469,7 @@ pub fn load_medium_release(from: Option<&Path>) -> Result<Verified> {
         Some(dir) => {
             let read = |name: &str| -> Result<(Vec<u8>, String)> {
                 let path = dir.join(name);
-                let meta = fs::metadata(&path).with_context(|| {
-                    format!(
-                        "cannot read {} (the folder must hold {name})",
-                        path.display()
-                    )
-                })?;
-                ensure!(
-                    meta.is_file() && meta.len() <= CHANNEL_FILE_LIMIT,
-                    "{} is not a file of at most {CHANNEL_FILE_LIMIT} bytes",
-                    path.display()
-                );
-                Ok((fs::read(&path)?, path.display().to_string()))
+                Ok((read_local(&path, name)?, path.display().to_string()))
             };
             let (bytes, what) = read("release.json")?;
             let (sig, sig_what) = read("release.json.sig")?;
@@ -534,6 +533,19 @@ fn verify(
     Ok((manifest, signer))
 }
 
+/// A release's manifest or signature from a folder: `name`'s file, read only up to
+/// [`CHANNEL_FILE_LIMIT`].
+fn read_local(path: &Path, name: &str) -> Result<Vec<u8>> {
+    let meta = fs::metadata(path)
+        .with_context(|| format!("cannot read {} (the folder must hold {name})", path.display()))?;
+    ensure!(
+        meta.is_file() && meta.len() <= CHANNEL_FILE_LIMIT,
+        "{} is not a file of at most {CHANNEL_FILE_LIMIT} bytes",
+        path.display()
+    );
+    fs::read(path).with_context(|| format!("reading {}", path.display()))
+}
+
 /// The manifest of a release `fetch` left in `dir`, its signature checked again against the
 /// trusted keys (an interrupted `apply` resumes from such a folder). No serial check: by then Recipe
 /// may already have written this release as the installed one.
@@ -547,9 +559,8 @@ pub fn load_fetched(dir: &Path) -> Result<Verified> {
     let trust = crate::trust::load(crate::trust::Need::Offline)?;
     let path = dir.join("release.json");
     let sig_path = dir.join("release.json.sig");
-    let bytes = fs::read(&path).with_context(|| format!("reading {}", path.display()))?;
-    let sig_text =
-        fs::read(&sig_path).with_context(|| format!("reading {}", sig_path.display()))?;
+    let bytes = read_local(&path, "release.json")?;
+    let sig_text = read_local(&sig_path, "release.json.sig")?;
     let (manifest, _) = verify(
         &trust,
         &os,
