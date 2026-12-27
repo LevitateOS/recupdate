@@ -8,7 +8,7 @@ window and decides nothing: recab, the mutable updater and the apps call it. Des
 
 | Command | Who | What |
 | --- | --- | --- |
-| `recupdate check [--json]` | anyone | Fetch the channel file, verify it, say whether a newer release exists, whether the installed one is only partly installed (below), and whether an apply was interrupted. Exit 0 whether or not one exists; non-zero with the reason on stderr when the check failed. |
+| `recupdate check [--json]` | anyone | Fetch the channel file, verify it, say whether a newer release exists, whether the installed one is only partly installed (below), and whether an apply was interrupted. Exit 0 whether or not one exists; non-zero with the reason on stderr when the check failed (without `--json`, an interrupted apply is still named). |
 | `recupdate fetch [--json]` | root | Download the release's `base`, `boot` and `recipes` archives into the cache folder and verify each SHA-256. Interrupted downloads resume. Refuses the installed serial unless that release is only partly installed or `--reinstall` is given. |
 | `recupdate fetch-parts [--json] [--categories a,b] [--from DIR] [--list]` | root | Download the category parts of the release this medium was built from, verify them and unpack them into Recipe's package cache (below). |
 | `recupdate app-updates` | root | Check now and keep the channel's signed app updates (Firefox and the system's own programs) for the installed release; `--json`. Installs nothing (below). |
@@ -29,7 +29,8 @@ instead, and when the network or the server fails it keeps the previous file and
 `"attempted_at"`.
 `interrupted` is set while `/var/lib/recupdate/applying.json` exists: an apply began changing
 the system and did not finish, so the updater offers "Finish the update" (which runs
-`recupdate apply`). An unreadable record shows as `{"version":"","serial":0}`; `apply` then
+`recupdate apply`). `apply` puts it into `available.json` as soon as the record is written, and a
+refused channel keeps it. An unreadable record shows as `{"version":"","serial":0}`; `apply` then
 says what is wrong with it.
 
 ## A partly installed release
@@ -132,6 +133,8 @@ the system's own programs (`docs/release-engineering.md`, section 8 items 7 to 9
   A lower number than the kept one, or the same number with other content, is refused (what `more`
   adds to a set that an older recupdate kept is taken). A channel
   that is refused, out of reach or without `app_updates` changes nothing. `check` never writes.
+- **A newer release.** Its lists start empty. A set then published for the installed release
+  (`min_serial`) keeps beside it the kept programs it does not name, when the same key signed both.
 - **A withdrawn key.** What a withdrawn key signed is dropped, with its number, so a new key can
   publish again. An installed program stays; `recipe --system install NAME` puts the
   release's copy of Firefox or a group back.
@@ -187,10 +190,12 @@ also needs what recsetup's mutable boot step (`recab init --mode mutable`) leave
 mounted as vfat at `/boot` and a systemd-boot entry for the running root.
 
 **Steps** (`Step n of 5: …` on stdout, or the §10 JSON lines with `--json`; `progress`
-lines of the downloads and of Recipe are passed through):
+lines of the downloads and of Recipe are passed through; with `--json` recupdate also passes on
+Recipe's error output, and an app that is gone does not stop the install):
 
-1. Fetch: the channel's release into `/var/cache/recupdate/<serial>/`, everything
-   downloaded and verified before any file changes. If its serial is not above the
+1. Fetch: the channel's release into `/var/cache/recupdate/<serial>/`, its three archives
+   downloaded and verified before any file changes (the packages of the programs that changed
+   are downloaded by Recipe in step 3 and need the network). If its serial is not above the
    installed one and that release is complete, `apply` ends with "up to date" (`done` with `restart_needed: false`).
 2. Write the intent record `/var/lib/recupdate/applying.json` (atomically):
    `{"schema":1,"version","serial","folder","step":"apply-release"|"boot"}`.
@@ -239,6 +244,10 @@ missing fails before anything changes.
 | 4 Boot | The intent record (`step: boot`). The release is applied to `/`; the previous entry stays the default. Files this step wrote are removed again; if the firmware variable could not be set, `loader.conf` is put back. | `recupdate apply` again: it runs step 4 only. |
 | 5 | The new entry is the default; only the record removal failed. | `recupdate apply` again finishes. |
 
+While an apply is recorded, `apply` also asks the channel. A release newer than the recorded one
+is downloaded and takes its place, from step 3. When that does not work out (no network, a
+refused channel, a failed download), `apply` goes on with the recorded release as above.
+
 If the cached folder of an interrupted apply is gone or no longer verifies, `apply`
 downloads the channel's release (newer than the installed one, or the same one while it is not
 complete) and continues with it from step 3.
@@ -273,7 +282,9 @@ system's.
 `dist/` holds the service files the images install: `recupdate-notice.service` and
 `.timer` (systemd, daily, up to 1 hour random delay, persistent),
 `recupdate-notice.periodic` (for `/etc/periodic/hourly/recupdate-notice` on OpenRC: it checks when
-the last check, `/var/lib/recupdate/notice.stamp`, is a day old),
+the last check, `/var/lib/recupdate/notice.stamp`, is a day old; a check that did not reach the
+channel leaves no stamp, so the next hour tries again, and the systemd service tries again after
+10 minutes),
 `recupdate-after-update.service` (systemd, enabled by a link under
 `/usr/lib/systemd/system/multi-user.target.wants/`, so the base carries it),
 `recupdate-after-update.openrc` (for `/etc/init.d/recupdate-after-update` in the `default`

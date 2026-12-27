@@ -11,7 +11,8 @@
 //! 5. The intent record is removed; done, with a restart needed.
 //!
 //! Run again after an interruption, `apply` reads the intent record and resumes: step 3 again
-//! when it had not finished (Recipe resumes its own part), else step 4.
+//! when it had not finished (Recipe resumes its own part), else step 4. A release newer than
+//! the recorded one takes its place, from step 3, once it is downloaded.
 //!
 //! Recipe is found on `PATH` before the update record is written, and step 3 names the path it
 //! found. A resume whose remaining step is the boot does not need it. There is no program
@@ -21,7 +22,7 @@ use anyhow::{anyhow, Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::fs;
-use std::io::{BufRead, BufReader, ErrorKind};
+use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
@@ -204,6 +205,24 @@ fn with_fetch_report<T>(report: Report, run: impl FnOnce(&crate::fetch::Report) 
     })
 }
 
+/// The channel's release, downloaded, when it is newer than the one an interrupted update is of:
+/// it may be the one that fixes what interrupted it.
+fn newer_release(report: Report, serial: u64) -> Result<Option<(Manifest, PathBuf)>> {
+    let channel = crate::release::load_channel(crate::trust::Need::Required)?;
+    if channel.manifest.serial <= serial {
+        return Ok(None);
+    }
+    report.stale(&channel);
+    // It starts at step 3, which needs Recipe also when only the boot step was left.
+    recipe_path()?;
+    report.sub(&format!(
+        "{} {} is newer; downloading it instead",
+        channel.manifest.os, channel.manifest.version
+    ));
+    let folder = fetch(report, &channel)?;
+    Ok(Some((channel.manifest, folder)))
+}
+
 /// The `recipe` that applies a release, by the path found on `PATH`.
 fn recipe_path() -> Result<PathBuf> {
     crate::util::which("recipe").ok_or_else(|| {
@@ -242,7 +261,7 @@ fn apply(report: Report, reinstall: bool, allow_initramfs_without_unlock: bool) 
     };
     let resuming = intent.is_some();
     let (manifest, folder, step): (Manifest, PathBuf, Step) = match intent {
-        Some(intent) => {
+        Some(intent) => 'resume: {
             report.step(
                 1,
                 &format!(
@@ -250,6 +269,13 @@ fn apply(report: Report, reinstall: bool, allow_initramfs_without_unlock: bool) 
                     intent.version, intent.serial
                 ),
             );
+            let newer = newer_release(report, intent.serial).unwrap_or_else(|error| {
+                report.sub(&format!("{error:#}; going on with the downloaded release"));
+                None
+            });
+            if let Some((manifest, folder)) = newer {
+                break 'resume (manifest, folder, Step::ApplyRelease);
+            }
             match crate::release::load_fetched(&intent.folder).and_then(|release| {
                 anyhow::ensure!(
                     release.manifest.serial == intent.serial,
@@ -383,6 +409,8 @@ fn apply(report: Report, reinstall: bool, allow_initramfs_without_unlock: bool) 
         step,
     };
     write_intent(&intent).map_err(unchanged)?;
+    // So that the apps offer to finish it, should this run be cut off from here on.
+    refresh_report();
 
     let recorded = |error: anyhow::Error| {
         anyhow!(
@@ -420,12 +448,7 @@ boot entry. The update is recorded in {}: run `recupdate apply` again to install
 
     report.step(5, "Removing the update record");
     clear_intent()?;
-    // The kept report says what was installed before; the apps and the login notice read it.
-    if let Err(error) = crate::release::installed()
-        .and_then(|now| crate::check::refresh(&now, &crate::release::state(&now)))
-    {
-        eprintln!("recupdate: warning: the kept report of the last check was not brought up to date: {error:#}");
-    }
+    refresh_report();
     let boot = match &installed.previous {
         Some(previous) => format!(
             "the boot entry {} is the default, and '{previous}' stays in the boot menu as the previous kernel.",
@@ -445,18 +468,34 @@ boot entry. The update is recorded in {}: run `recupdate apply` again to install
     Ok(())
 }
 
+/// Bring the kept report of the last check, which the apps and the login notice read, up to
+/// date with what is installed and recorded now. A failure is a warning only.
+fn refresh_report() {
+    if let Err(error) = crate::release::installed()
+        .and_then(|now| crate::check::refresh(&now, &crate::release::state(&now)))
+    {
+        eprintln!("recupdate: warning: the kept report of the last check was not brought up to date: {error:#}");
+    }
+}
+
 /// Run `command` with its stdout read line by line. A JSON `progress` line is passed through
 /// (JSON) or dropped (text); a JSON `step` line is shown indented (text) or dropped (JSON,
 /// where recupdate's own steps count); a `failed` line's error names the failure; any other
-/// line goes to stdout (text) or stderr (JSON). Stderr is recupdate's.
+/// line goes to stdout (text) or stderr (JSON). Stderr is recupdate's; with JSON, where an app
+/// reads it, it is passed on by recupdate, so that the command does not stop when the app is
+/// gone.
 fn run_child(report: Report, mut command: Command) -> Result<()> {
     let shown = format!("{command:?}");
+    if report.json {
+        command.stderr(Stdio::piped());
+    }
     let mut child = command
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .spawn()
         .with_context(|| format!("cannot run {shown}"))?;
     let stdout = child.stdout.take().context("the child's stdout")?;
+    let errors = child.stderr.take().map(|stderr| std::thread::spawn(|| pass_on(stderr)));
     let mut failure = None;
     for line in BufReader::new(stdout).lines() {
         let line = line.with_context(|| format!("reading the output of {shown}"))?;
@@ -486,6 +525,9 @@ fn run_child(report: Report, mut command: Command) -> Result<()> {
     let status = child
         .wait()
         .with_context(|| format!("waiting for {shown}"))?;
+    if let Some(errors) = errors {
+        let _ = errors.join();
+    }
     if status.success() {
         return Ok(());
     }
@@ -493,4 +535,19 @@ fn run_child(report: Report, mut command: Command) -> Result<()> {
         Some(error) => format!("{shown} failed: {error}"),
         None => format!("{shown} failed ({status})"),
     }))
+}
+
+/// Copy a child's error output to this process's, reading on when nothing takes it any more.
+fn pass_on(mut from: impl Read) {
+    let mut buffer = [0; 4096];
+    loop {
+        match from.read(&mut buffer) {
+            Ok(0) => return,
+            Ok(n) => {
+                let _ = std::io::stderr().write_all(&buffer[..n]);
+            }
+            Err(e) if e.kind() == ErrorKind::Interrupted => {}
+            Err(_) => return,
+        }
+    }
 }

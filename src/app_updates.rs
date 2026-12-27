@@ -300,7 +300,8 @@ fn kept(serial: u64) -> Option<Record> {
 
 /// Why `set` may not take the place of `kept`; `Ok` also when it is the same. Under one number
 /// the content is one, but the recupdate that kept it may have been one that does not read `more`:
-/// what is there may be added to the set, or be newer than in it.
+/// what is there may be added to the set, or be newer than in it. From a newer release than this
+/// computer's, the set may also lack a kept program: one that [`carry`] added and could not again.
 fn follows(set: &Set, kept: Option<&Record>) -> Result<()> {
     let Some(kept) = kept else { return Ok(()) };
     let Set { record: set, more, .. } = set;
@@ -320,12 +321,36 @@ fn follows(set: &Set, kept: Option<&Record>) -> Result<()> {
                         || (app.name == had.name
                             && more.contains(&app.name)
                             && newer(&app.version, &had.version))
-                })
+                }) || (set.channel > set.serial
+                    && !set.apps.iter().any(|app| app.name == had.name))
             }),
         "refused the channel's app updates: number {} is here already with other content",
         set.number
     );
     Ok(())
+}
+
+/// Add the programs of `kept` that `set` does not name, with their files as they are on disk. One
+/// whose files are not what the record says is left out.
+fn carry(set: &mut Set, kept: &Record) {
+    let folder = dir().join(kept.serial.to_string());
+    for app in &kept.apps {
+        if set.record.apps.iter().any(|new| new.name == app.name) {
+            continue;
+        }
+        let texts: Option<Vec<(String, String)>> = app
+            .files
+            .iter()
+            .map(|(file, sha)| {
+                let text = fs::read_to_string(folder.join(file)).ok()?;
+                (sha256(text.as_bytes()) == *sha).then(|| (file.clone(), text))
+            })
+            .collect();
+        if let Some(texts) = texts {
+            set.record.apps.push(app.clone());
+            set.texts.extend(texts);
+        }
+    }
 }
 
 /// What a verified channel offers `installed`. Reads only.
@@ -344,6 +369,16 @@ pub fn offer(
     };
     let set = read_set(value, m, installed.serial, signer, &mut offer.notes)
         .context("refused the channel's app updates")
+        .map(|mut set| {
+            // A newer release has emptied the lists: what was published for this one since does
+            // not take away what is kept and still waits to be installed.
+            if m.serial > installed.serial && !set.record.apps.is_empty() {
+                if let Some(kept) = offer.kept.as_ref().filter(|kept| kept.signer == signer) {
+                    carry(&mut set, kept);
+                }
+            }
+            set
+        })
         .and_then(|set| follows(&set, offer.kept.as_ref()).map(|()| set));
     match set {
         // Nothing for this older release: what is kept for it stays.

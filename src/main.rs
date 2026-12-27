@@ -1,6 +1,22 @@
 //! recupdate: the one program that talks to the release channel.
 //! Design: docs/release-engineering.md (sections 5 and 10).
 
+// std's println! and eprintln! panic when nothing reads the line any more (a closed window or
+// pipe), which would stop an update half way. These write and go on. Before the modules, so
+// that they hold in all of them.
+macro_rules! println {
+    ($($line:tt)*) => {{
+        use std::io::Write as _;
+        let _ = writeln!(std::io::stdout(), $($line)*);
+    }};
+}
+macro_rules! eprintln {
+    ($($line:tt)*) => {{
+        use std::io::Write as _;
+        let _ = writeln!(std::io::stderr(), $($line)*);
+    }};
+}
+
 mod after_update;
 mod app_updates;
 mod apply;

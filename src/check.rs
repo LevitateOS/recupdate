@@ -119,6 +119,16 @@ fn interrupted() -> Value {
     }
 }
 
+/// What `check` says of the `interrupted` of a report.
+fn interrupted_line(interrupted: &Value) -> Option<String> {
+    let i = interrupted.as_object()?;
+    Some(format!(
+        "an update to {} (serial {}) was interrupted; run `recupdate apply` as root to finish it",
+        i["version"].as_str().unwrap_or(""),
+        i["serial"].as_u64().unwrap_or(0)
+    ))
+}
+
 /// `available` for the installed release while it is only partly installed: installing it once
 /// more finishes it. `unfinished` names the packages left, and only what is not in the download
 /// folder any more is downloaded again.
@@ -190,7 +200,7 @@ fn build_report(
 /// Bring the kept report up to date with what this computer itself knows, without the network:
 /// which release is installed, whether it is complete, and whether an apply was cut off. A
 /// newer release the last check found stays. Without a kept report one is made only to say that
-/// the installed release is not complete.
+/// the installed release is not complete or that an apply has not finished.
 pub fn refresh(installed: &crate::release::Installed, state: &crate::release::State) -> Result<()> {
     let path = state_dir().join("available.json");
     let kept = std::fs::read(&path)
@@ -199,7 +209,9 @@ pub fn refresh(installed: &crate::release::Installed, state: &crate::release::St
         .filter(Value::is_object);
     let mut report = match kept {
         Some(report) => report,
-        None if state.unfinished.is_empty() || path.exists() => return Ok(()),
+        None if (state.unfinished.is_empty() && interrupted().is_null()) || path.exists() => {
+            return Ok(())
+        }
         None => json!({
             "schema": 1,
             "os": installed.os,
@@ -254,7 +266,7 @@ fn rejected_report(
         "os": os.id,
         "installed": { "version": installed.version, "serial": installed.serial },
         "available": null,
-        "interrupted": null,
+        "interrupted": interrupted(),
         "automatic": automatic,
         "support_end": support_days_left(os).and_then(|_| os.support_end.clone()),
         "support_state": support_state(os),
@@ -274,13 +286,16 @@ pub fn check(json: bool) -> Result<()> {
     let report = match report() {
         Ok(report) => report,
         Err(error) => {
-            // An unreachable channel says nothing about the support line, which is
-            // decided by this computer alone: say it before the error.
+            // An unreachable channel says nothing about the support line or an interrupted
+            // apply, which are decided by this computer alone: say them before the error.
             if !json {
                 if let Some(Some((state, end))) = local_support() {
                     if let Some(line) = support_line(Some(state), &end) {
                         println!("{line}");
                     }
+                }
+                if let Some(line) = interrupted_line(&interrupted()) {
+                    println!("{line}");
                 }
             }
             return Err(error);
@@ -319,12 +334,8 @@ pub fn check(json: bool) -> Result<()> {
         }
         print_app_update_notes(&report);
         let installed = &report["installed"];
-        if let Some(i) = report["interrupted"].as_object() {
-            println!(
-                "an update to {} (serial {}) was interrupted; run `recupdate apply` as root to finish it",
-                i["version"].as_str().unwrap_or(""),
-                i["serial"].as_u64().unwrap_or(0)
-            );
+        if let Some(line) = interrupted_line(&report["interrupted"]) {
+            println!("{line}");
         }
         match report["available"].as_object() {
             Some(a) if a["serial"] == installed["serial"] => println!(
@@ -341,7 +352,7 @@ pub fn check(json: bool) -> Result<()> {
                 if crate::boot::ab_fact().ok().flatten().is_some() { "recab update" } else { "recupdate apply" }
             ),
             Some(a) => println!(
-                "{} {} is available (installed: {}); download {} MiB",
+                "{} {} is available (installed: {}); download {} MiB for the system itself, and the programs that changed while it installs",
                 report["os"].as_str().unwrap_or(""),
                 a["version"].as_str().unwrap_or(""),
                 installed["version"].as_str().unwrap_or(""),
@@ -397,6 +408,9 @@ fn keep(channel: &mut crate::release::Verified, installed: &crate::release::Inst
     Ok(())
 }
 
+/// `notice`'s exit code when the channel could not be reached (`EX_TEMPFAIL`).
+const UNREACHED: i32 = 75;
+
 /// Run the check and write `available.json`; the background job of the daily timer.
 ///
 /// `check = off` in `/etc/recupdate.conf` (`RECUPDATE_CONFIG` names another file) ends it
@@ -406,12 +420,15 @@ fn keep(channel: &mut crate::release::Verified, installed: &crate::release::Inst
 /// true without any check). A report that cannot be read is left as it is, and a line on
 /// stderr names the file and the fix.
 ///
+/// When the network or the server could not be reached, the job ends with [`UNREACHED`], so that
+/// the timer's unit and the periodic job try again soon instead of a day later.
+///
 /// A check that could not be made is a normal outcome for a background job: the machine is
 /// offline, the channel does not exist yet (404), the system has no release record or no
 /// release key. It prints one line to stderr, keeps the old `available.json` (setting its
 /// `automatic` again, recording the time of the attempt in its `attempted_at` and working out
-/// its `support_end` and `support_state` again, as with `check = off`) and exits 0,
-/// so the timer's unit does not count as failed. A channel that downloads and is refused (signature, withdrawn key, schema, OS,
+/// its `support_end` and `support_state` again, as with `check = off`) and, but for the
+/// network, exits 0, so the timer's unit does not count as failed. A channel that downloads and is refused (signature, withdrawn key, schema, OS,
 /// serial) is not that: `available.json` then carries `"channel": {"error": "<one line>"}`,
 /// which `notify-user` turns into a notification, and the job still exits 0. A fault of this
 /// machine exits 1: unreadable `/etc/os-release`, a release record that exists but is
@@ -469,8 +486,12 @@ pub fn notice() -> Result<()> {
     if let Err(error) = crate::app_updates::forget_withdrawn() {
         eprintln!("recupdate: the kept app updates were not checked: {error:#}");
     }
+    let mut unreached = false;
     let report = match channel {
         Ok(mut channel) => {
+            // Only the release downloaded before comes without a freshness: the channel was
+            // not reached.
+            unreached = channel.freshness.is_none();
             if let Err(error) = keep(&mut channel, &installed) {
                 eprintln!("recupdate: the channel's app updates were not kept: {error:#}");
             }
@@ -501,9 +522,19 @@ pub fn notice() -> Result<()> {
                     set_support(&mut old, &os);
                     write_report(&old)?;
                 }
+                if matches!(
+                    crate::net::net_error(&error),
+                    Some(crate::net::NetError::Transport { .. })
+                ) {
+                    std::process::exit(UNREACHED);
+                }
                 return Ok(());
             }
         }
     };
-    write_report(&report)
+    write_report(&report)?;
+    if unreached {
+        std::process::exit(UNREACHED);
+    }
+    Ok(())
 }

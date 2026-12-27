@@ -330,7 +330,7 @@ fn fetch_and_unpack_part(
     let file_name = format!("{}.tar.zst", part.name);
 
     // Stage into a per-part directory on the same filesystem as `recipe_cache`
-    // so we can stream-verify the archive's SHA-256 before committing anything
+    // so we can verify the archive's SHA-256 before committing anything
     // into the cache, then rename into place in O(1).
     let stage_dir = recipe_cache.join(format!(".part-stage-{}", part.name));
     let _ = fs::remove_dir_all(&stage_dir);
@@ -377,53 +377,27 @@ fn fetch_and_unpack_part(
             emit_progress(part.size, part.size);
         }
         None => {
+            // To a file first, so that a broken connection keeps what has arrived.
+            let report = Report {
+                step: &|_, _| {},
+                progress: emit_progress,
+            };
+            get_archive(dir, &file_name, &part.archive(), plain_http, &report)?;
             let cached_archive = dir.join(&file_name);
-            let partial_archive = dir.join(format!("{file_name}.part"));
-            if cached_archive.exists() || partial_archive.exists() {
-                // Resume or reuse an existing local download via `get_archive`.
-                let report = Report {
-                    step: &|_, _| {},
-                    progress: emit_progress,
-                };
-                get_archive(dir, &file_name, &part.archive(), plain_http, &report)?;
-                let file = fs::File::open(&cached_archive)
-                    .with_context(|| format!("opening {}", cached_archive.display()))?;
-                let (got, _) = unpack_stream(
-                    file,
-                    &cached_archive.display().to_string(),
-                    Some(part.size),
-                    &stage_dir,
-                )?;
-                ensure!(
-                    got == want,
-                    "{} has SHA-256 {got}, the signed manifest says {want}",
-                    cached_archive.display()
-                );
-                let _ = fs::remove_file(&cached_archive);
-            } else {
-                // Stream directly from HTTP -> TeeSha256 -> zstd -> tar -> stage_dir,
-                // avoiding writing and re-reading the compressed archive on disk.
-                ensure!(
-                    part.url.starts_with("https://")
-                        || (plain_http && part.url.starts_with("http://")),
-                    "the manifest's address for {file_name} is not allowed: {} (https is required; http is accepted only when the channel itself is an http:// address)",
-                    part.url
-                );
-                let stream = crate::net::open_stream(&part.url)?;
-                let prog = ProgressReader::new(stream, part.size, emit_progress);
-                let (got, read_bytes) = unpack_stream(prog, &part.url, Some(part.size), &stage_dir)?;
-                ensure!(
-                    read_bytes == part.size,
-                    "{} ended after {read_bytes} of {} bytes",
-                    part.url,
-                    part.size
-                );
-                ensure!(
-                    got == want,
-                    "{file_name} has SHA-256 {got}, the signed manifest says {want}"
-                );
-                emit_progress(part.size, part.size);
-            }
+            let file = fs::File::open(&cached_archive)
+                .with_context(|| format!("opening {}", cached_archive.display()))?;
+            let (got, _) = unpack_stream(
+                file,
+                &cached_archive.display().to_string(),
+                Some(part.size),
+                &stage_dir,
+            )?;
+            ensure!(
+                got == want,
+                "{} has SHA-256 {got}, the signed manifest says {want}",
+                cached_archive.display()
+            );
+            let _ = fs::remove_file(&cached_archive);
         }
     }
 

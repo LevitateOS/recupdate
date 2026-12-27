@@ -76,12 +76,6 @@ pub fn get_bounded(url: &str, limit: u64) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
-/// Open an HTTP GET response body as a streaming reader.
-pub fn open_stream(url: &str) -> Result<Box<dyn Read + Send + Sync>> {
-    let response = agent().get(url).call().map_err(|e| describe(e, url))?;
-    Ok(response.into_reader())
-}
-
 /// A `Read` adapter that hashes every byte passing through it with SHA-256
 /// and tracks total bytes read, optionally bounding reads to `max_bytes`.
 pub struct TeeSha256<R> {
