@@ -60,6 +60,11 @@ const WITH_PINS: [&str; 2] = ["firefox", "firewall"];
 const RECORD: &str = "update.json";
 /// A recipe file is a few KiB, and the whole channel file is at most 64.
 const FILE_LIMIT: usize = 32 * 1024;
+/// A program update is installed like a release, so a new one is kept only when the online list of
+/// withdrawn keys was checked, or with the override.
+const HELD_BACK: &str = "the channel's app updates were not kept: the list of withdrawn release keys could \
+not be checked; connect to the network and run `recupdate app-updates` again, or pass \
+--skip-revocation-check (or set RECUPDATE_SKIP_REVOCATION_CHECK=1)";
 
 #[derive(Deserialize)]
 struct Section {
@@ -446,8 +451,24 @@ impl Offer {
         }
     }
 
-    pub fn refused(&self) -> bool {
+    /// Why the channel's set was refused as a whole.
+    pub fn refused(&self) -> Option<&'static str> {
         self.refused
+            .then_some("the channel's app updates were refused; what this computer had stays")
+    }
+
+    /// Leave the channel's set unkept; the one kept before stays. Says so, and returns true,
+    /// when the channel's is another one.
+    pub fn hold_back(&mut self) -> bool {
+        let Some(set) = &self.set else { return false };
+        let new = !set.record.apps.is_empty()
+            && !self.kept.as_ref().is_some_and(|kept| {
+                kept.place() == set.record.place() && kept.apps == set.record.apps
+            });
+        if new {
+            self.notes.push(HELD_BACK.to_owned());
+        }
+        new
     }
 
     /// [`store`] kept the channel's set.
@@ -648,7 +669,7 @@ pub fn run(json: bool) -> Result<()> {
         unsafe { libc::geteuid() } == 0,
         "recupdate app-updates must run as root"
     );
-    let (report, refused) = crate::check::check_and_keep()?;
+    let (report, not_kept) = crate::check::check_and_keep()?;
     let text = json!({
         "schema": 1,
         "installed": report["installed"],
@@ -660,7 +681,7 @@ pub fn run(json: bool) -> Result<()> {
     } else {
         let lines = lines(&report);
         let newer = report["available"]["serial"].as_u64() > report["installed"]["serial"].as_u64();
-        if lines.is_empty() && !refused {
+        if lines.is_empty() && not_kept.is_none() {
             println!(
                 "{}",
                 if newer {
@@ -674,7 +695,9 @@ pub fn run(json: bool) -> Result<()> {
             println!("{line}");
         }
     }
-    ensure!(!refused, "the channel's app updates were refused; what this computer had stays");
-    Ok(())
+    match not_kept {
+        Some(why) => bail!("{why}"),
+        None => Ok(()),
+    }
 }
 

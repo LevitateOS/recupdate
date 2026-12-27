@@ -44,6 +44,9 @@ pub struct Intent {
     pub folder: PathBuf,
     /// The step to run next.
     pub step: Step,
+    /// The run was `--reinstall`, so its resume is too.
+    #[serde(default)]
+    pub reinstall: bool,
 }
 
 #[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq)]
@@ -193,6 +196,17 @@ fn lock() -> Result<fs::File> {
     Ok(file)
 }
 
+/// Whether an `apply` runs now: it holds the lock. A lock file that is missing or cannot be read
+/// counts as free. The lock taken to see it is let go at once.
+pub fn running() -> bool {
+    use std::os::fd::AsRawFd;
+    let Ok(file) = fs::File::open(LOCK) else {
+        return false;
+    };
+    // SAFETY: flock on a file descriptor this function owns.
+    unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_SH | libc::LOCK_NB) != 0 }
+}
+
 /// Download and verify the channel's release into the cache, with nested reporting.
 fn fetch(report: Report, channel: &crate::release::Verified) -> Result<PathBuf> {
     with_fetch_report(report, |r| crate::fetch::into_cache(channel, r))
@@ -247,7 +261,7 @@ fn apply(report: Report, reinstall: bool, allow_initramfs_without_unlock: bool) 
     // Holding the lock, no other apply can own these temp files, so they are leftovers.
     remove_stale_temps();
     // Everything the boot step needs is checked before the first change.
-    crate::boot::prepare()?;
+    let boot = crate::boot::prepare()?;
 
     let unchanged = |error: anyhow::Error| anyhow!("{error:#}; nothing on this system changed");
     let intent = read_intent()?;
@@ -260,6 +274,7 @@ fn apply(report: Report, reinstall: bool, allow_initramfs_without_unlock: bool) 
         _ => Some(recipe_path()?),
     };
     let resuming = intent.is_some();
+    let reinstall = reinstall || intent.as_ref().is_some_and(|intent| intent.reinstall);
     let (manifest, folder, step): (Manifest, PathBuf, Step) = match intent {
         Some(intent) => 'resume: {
             report.step(
@@ -285,6 +300,7 @@ fn apply(report: Report, reinstall: bool, allow_initramfs_without_unlock: bool) 
                     intent.serial
                 );
                 // What interrupted the update can have damaged the archives too.
+                let _cache = crate::fetch::lock_cache()?;
                 with_fetch_report(report, |r| {
                     crate::fetch::archives(&intent.folder, &release, r)
                 })?;
@@ -306,6 +322,7 @@ fn apply(report: Report, reinstall: bool, allow_initramfs_without_unlock: bool) 
                                 intent_path().display()
                             )
                         })?;
+                    report.stale(&channel);
                     // The fallback downloads the channel's release to finish the update: it
                     // must still be newer than what is installed, or the installed one while
                     // that is not complete (the fresh path refuses anything else). Without this,
@@ -388,7 +405,8 @@ fn apply(report: Report, reinstall: bool, allow_initramfs_without_unlock: bool) 
         Ok(installed)
             if resumed
                 && installed.serial == manifest.serial
-                && crate::release::state(&installed).complete =>
+                // Without Recipe's answer step 3 runs again, which it can resume.
+                && crate::release::read_state(&installed).is_ok_and(|state| state.complete) =>
         {
             recipe = None;
             Step::Boot
@@ -400,6 +418,21 @@ fn apply(report: Report, reinstall: bool, allow_initramfs_without_unlock: bool) 
         recipe = Some(recipe_path()?);
     }
 
+    // What can stop the boot step for this release, while the system's files are as they were.
+    if step == Step::ApplyRelease {
+        boot.check_release(&folder, &manifest, allow_initramfs_without_unlock)
+            .map_err(|error| {
+                if resuming {
+                    anyhow!(
+                        "{error:#}; the interrupted update is still recorded in {}",
+                        intent_path().display()
+                    )
+                } else {
+                    unchanged(error)
+                }
+            })?;
+    }
+
     report.step(2, "Recording the update before changing anything");
     let mut intent = Intent {
         schema: 1,
@@ -407,6 +440,7 @@ fn apply(report: Report, reinstall: bool, allow_initramfs_without_unlock: bool) 
         serial: manifest.serial,
         folder: folder.clone(),
         step,
+        reinstall,
     };
     write_intent(&intent).map_err(unchanged)?;
     // So that the apps offer to finish it, should this run be cut off from here on.

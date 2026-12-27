@@ -365,6 +365,75 @@ impl Boot {
             .unwrap_or_else(|| stem(&self.booted_id).to_string())
     }
 
+    /// The directory and entry name (less `.conf`) of the release's kernel; None when the
+    /// system runs from that entry already.
+    fn new_dir(&self, manifest: &Manifest) -> Result<Option<String>> {
+        let dir_name = format!("{}-{}", self.prefix, manifest.serial);
+        if stem(&self.booted_id).eq_ignore_ascii_case(&dir_name) {
+            return Ok(None);
+        }
+        if self.booted.dirs().contains(&dir_name.to_ascii_lowercase()) {
+            bail!(
+                "the booted entry {} loads files from /{dir_name}, which this update would \
+replace; refusing to change the files the system runs from",
+                self.booted_id
+            );
+        }
+        Ok(Some(dir_name))
+    }
+
+    /// What can be known of the boot step before the system's files are replaced, with nothing
+    /// changed: the release's boot files unpack, its initramfs can unlock an encrypted root, and
+    /// the new kernel has room.
+    pub fn check_release(
+        &self,
+        folder: &Path,
+        manifest: &Manifest,
+        allow_initramfs_without_unlock: bool,
+    ) -> Result<()> {
+        if self.new_dir(manifest)?.is_none() {
+            return Ok(());
+        }
+        let files = unpack(folder, manifest)?;
+        files.check_unlock(allow_initramfs_without_unlock)?;
+        let need = files.size()?;
+        let free = recboot::esp::free_bytes(&self.esp)?;
+        // What `install` removes before the new kernel is written when there is no room beside it.
+        let removable: u64 = self
+            .unneeded(&self.still_needed()?)?
+            .1
+            .iter()
+            .map(|path| folder_size(path))
+            .sum();
+        ensure!(
+            need <= free + removable,
+            "the new kernel and initramfs need {} MiB, but the EFI system partition has {} MiB \
+free and {} MiB of older kernels of this system to remove; free space on {ESP_MOUNT}",
+            need.div_ceil(1024 * 1024),
+            free / (1024 * 1024),
+            removable / (1024 * 1024)
+        );
+        Ok(())
+    }
+
+    /// The entries an update must not remove before the new one is in place: the booted one
+    /// and the default.
+    fn still_needed(&self) -> Result<Vec<String>> {
+        let mut names = vec![stem(&self.booted_id).to_string()];
+        if let Some(default) = get_var(LoaderVar::Default)? {
+            names.push(stem(&default).to_string());
+        }
+        if let Some(conf) = target_root::read_optional(&self.esp.join(LOADER_CONF))? {
+            names.extend(
+                conf.lines()
+                    .filter_map(key_value)
+                    .filter(|(key, _)| *key == "default")
+                    .map(|(_, value)| stem(value).to_string()),
+            );
+        }
+        Ok(names)
+    }
+
     /// The boot step: see the module documentation. A failure before the default is set
     /// removes what this step wrote and leaves the old entry the default. On an encrypted
     /// root the release's initramfs needs the unlock step, checked after unpacking it and
@@ -375,34 +444,21 @@ impl Boot {
         manifest: &Manifest,
         allow_initramfs_without_unlock: bool,
     ) -> Result<Installed> {
-        let dir_name = format!("{}-{}", self.prefix, manifest.serial);
-        let entry_name = format!("{dir_name}.conf");
-        if stem(&self.booted_id).eq_ignore_ascii_case(&dir_name) {
+        let Some(dir_name) = self.new_dir(manifest)? else {
             // The system already runs this release's kernel from this entry.
             return Ok(Installed {
                 entry: self.booted_id.clone(),
                 previous: None,
             });
-        }
-        if self.booted.dirs().contains(&dir_name.to_ascii_lowercase()) {
-            bail!(
-                "the booted entry {} loads files from /{dir_name}, which this update would \
-replace; refusing to change the files the system runs from",
-                self.booted_id
-            );
-        }
+        };
+        let entry_name = format!("{dir_name}.conf");
 
         let files = unpack(folder, manifest)?;
-        // An encrypted root refuses a release whose initramfs cannot unlock
-        // it before anything is written: the system would not boot.
-        if root_encrypted()? && !allow_initramfs_without_unlock {
-            recinit::installed::check_luks_unlock_initramfs(&files.dir.join(INITRD_FILE)).map_err(
-                |err| {
-                    anyhow!(
-                        "this release's initramfs cannot unlock the encrypted root ({err}); the system would not boot. Nothing was changed. Override: --allow-initramfs-without-unlock (for a person who will replace the initramfs before the first boot)"
-                    )
-                },
-            )?;
+        files.check_unlock(allow_initramfs_without_unlock)?;
+        // Without room beside them, the older kernels go before the new one is written and
+        // not after.
+        if recboot::esp::free_bytes(&self.esp)? < files.size()? {
+            self.prune(&self.still_needed()?);
         }
         let dir = self.esp.join(&dir_name);
         let entry_path = self.esp.join(ENTRIES_DIR).join(&entry_name);
@@ -458,7 +514,10 @@ replace; refusing to change the files the system runs from",
                 self.booted_id
             )));
         }
-        self.prune(&entry_name);
+        self.prune(&[
+            stem(&entry_name).to_string(),
+            stem(&self.booted_id).to_string(),
+        ]);
         Ok(Installed {
             entry: entry_name,
             previous: Some(self.booted_title()),
@@ -492,61 +551,79 @@ replace; refusing to change the files the system runs from",
         Ok(())
     }
 
-    /// Remove this system's entries other than `new` and the booted one, then this system's
-    /// entry directories no remaining entry loads from. Failures are warnings: the update is in
-    /// place.
-    fn prune(&self, new: &str) {
-        let keep = |name: &str| {
-            name.eq_ignore_ascii_case(new) || name.eq_ignore_ascii_case(&self.booted_id)
-        };
+    /// This system's entries other than those named in `keep` (as stems), and this system's
+    /// entry directories no remaining entry loads from.
+    fn unneeded(&self, keep: &[String]) -> Result<(Vec<PathBuf>, Vec<PathBuf>)> {
+        let mut entries = Vec::new();
+        let mut unread = false;
+        // Every directory any remaining entry loads from stays (other systems' included).
+        let mut used: Vec<String> = self.booted.dirs();
+        for name in entry_files(&self.esp)? {
+            let kept = keep.iter().any(|k| k.eq_ignore_ascii_case(stem(&name)));
+            if is_own_stem(&self.prefix, stem(&name)) && !kept {
+                entries.push(self.esp.join(ENTRIES_DIR).join(&name));
+            } else {
+                match read_entry(&self.esp, &name) {
+                    Ok(entry) => used.extend(entry.dirs()),
+                    Err(error) => {
+                        eprintln!("recupdate: warning: older kernel directories stay: {error:#}");
+                        unread = true;
+                    }
+                }
+            }
+        }
+        if unread {
+            return Ok((entries, Vec::new()));
+        }
+        let dirs = fs::read_dir(&self.esp)
+            .with_context(|| format!("reading {}", self.esp.display()))?
+            .flatten()
+            .filter(|dir| {
+                let name = dir.file_name().to_string_lossy().into_owned();
+                is_own_stem(&self.prefix, &name)
+                    && dir.path().is_dir()
+                    && !used.contains(&name.to_ascii_lowercase())
+            })
+            .map(|dir| dir.path())
+            .collect();
+        Ok((entries, dirs))
+    }
+
+    /// Remove what [`Boot::unneeded`] names. Failures are warnings: the update goes on, or is in
+    /// place already.
+    fn prune(&self, keep: &[String]) {
         let warn = |what: String, error: anyhow::Error| {
             eprintln!("recupdate: warning: could not remove {what}: {error:#}");
         };
-        let names = match entry_files(&self.esp) {
-            Ok(n) => n,
-            Err(error) => return warn("older boot entries".into(), error),
+        let (entries, dirs) = match self.unneeded(keep) {
+            Ok(unneeded) => unneeded,
+            Err(error) => return warn("older kernels".into(), error),
         };
-        for name in names
-            .iter()
-            .filter(|n| is_own_stem(&self.prefix, stem(n)) && !keep(n))
-        {
-            let path = self.esp.join(ENTRIES_DIR).join(name);
+        for path in entries {
             if let Err(error) = fs::remove_file(&path) {
                 warn(path.display().to_string(), error.into());
             }
         }
         let _ = target_root::sync_dir(&self.esp.join(ENTRIES_DIR));
-
-        // Every directory any remaining entry loads from stays (other systems' included).
-        let mut used: Vec<String> = self.booted.dirs();
-        match entry_files(&self.esp) {
-            Ok(names) => {
-                for name in names {
-                    match read_entry(&self.esp, &name) {
-                        Ok(entry) => used.extend(entry.dirs()),
-                        Err(error) => return warn("older kernel directories".into(), error),
-                    }
-                }
-            }
-            Err(error) => return warn("older kernel directories".into(), error),
-        }
-        let Ok(dirs) = fs::read_dir(&self.esp) else {
-            return;
-        };
-        for dir in dirs.flatten() {
-            let name = dir.file_name().to_string_lossy().into_owned();
-            let path = dir.path();
-            if is_own_stem(&self.prefix, &name)
-                && path.is_dir()
-                && !used.contains(&name.to_ascii_lowercase())
-            {
-                if let Err(error) = fs::remove_dir_all(&path) {
-                    warn(path.display().to_string(), error.into());
-                }
+        for path in dirs {
+            if let Err(error) = fs::remove_dir_all(&path) {
+                warn(path.display().to_string(), error.into());
             }
         }
         let _ = target_root::sync_dir(&self.esp);
     }
+}
+
+/// The bytes of the files directly in `dir` (a kernel directory has no folders).
+fn folder_size(dir: &Path) -> u64 {
+    fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|entry| entry.metadata().ok())
+        .filter(|meta| meta.is_file())
+        .map(|meta| meta.len())
+        .sum()
 }
 
 /// Whether the running root partition is a LUKS container (this mutable
@@ -573,6 +650,35 @@ fn root_encrypted() -> Result<bool> {
 /// The unpacked kernel and initramfs; the folder is removed when dropped.
 struct BootFiles {
     dir: PathBuf,
+}
+
+impl BootFiles {
+    /// An encrypted root refuses a release whose initramfs cannot unlock it: the system would
+    /// not boot.
+    fn check_unlock(&self, allow_initramfs_without_unlock: bool) -> Result<()> {
+        if root_encrypted()? && !allow_initramfs_without_unlock {
+            recinit::installed::check_luks_unlock_initramfs(&self.dir.join(INITRD_FILE)).map_err(
+                |err| {
+                    anyhow!(
+                        "this release's initramfs cannot unlock the encrypted root ({err}); the system would not boot. Override: --allow-initramfs-without-unlock (for a person who will replace the initramfs before the first boot)"
+                    )
+                },
+            )?;
+        }
+        Ok(())
+    }
+
+    /// The bytes the kernel and initramfs take.
+    fn size(&self) -> Result<u64> {
+        let mut size = 0;
+        for name in [KERNEL_FILE, INITRD_FILE] {
+            let path = self.dir.join(name);
+            size += fs::metadata(&path)
+                .with_context(|| format!("reading {}", path.display()))?
+                .len();
+        }
+        Ok(size)
+    }
 }
 
 impl Drop for BootFiles {

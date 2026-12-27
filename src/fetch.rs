@@ -110,9 +110,26 @@ pub fn into_cache(channel: &Verified, report: &Report) -> Result<PathBuf> {
     let m = &channel.manifest;
     let cache = cache_dir();
     let dir = cache.join(m.serial.to_string());
+    // Before the folder is made: the download this waits for removes the folders it does not need.
+    let _lock = lock_cache()?;
     fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
     fs::set_permissions(&cache, fs::Permissions::from_mode(0o755))?;
     fs::set_permissions(&dir, fs::Permissions::from_mode(0o755))?;
+
+    let keep = crate::apply::read_intent()
+        .ok()
+        .flatten()
+        .map(|intent| intent.folder);
+    // What nothing needs any more goes first: it may hold the room this download needs. The
+    // installed release's folder is needed while that release is only partly installed.
+    if let Ok(installed) = crate::release::installed() {
+        let held = cache.join(installed.serial.to_string());
+        let held = (held.join("release.json").exists()
+            && !crate::release::state(&installed).unfinished.is_empty())
+        .then_some(held);
+        remove_releases(&cache, &[Some(&dir), keep.as_ref(), held.as_ref()])?;
+    }
+    require_room(&cache, &dir, m)?;
 
     archives(&dir, channel, report)?;
 
@@ -120,97 +137,102 @@ pub fn into_cache(channel: &Verified, report: &Report) -> Result<PathBuf> {
     crate::util::write_atomic(&dir.join("release.json"), &channel.bytes, 0o644)?;
     crate::util::write_atomic(&dir.join("release.json.sig"), &channel.sig, 0o644)?;
 
-    let keep = crate::apply::read_intent()
-        .ok()
-        .flatten()
-        .map(|intent| intent.folder);
-    for entry in fs::read_dir(&cache)?.flatten() {
-        let name = entry.file_name();
-        let is_serial = name.to_string_lossy().chars().all(|c| c.is_ascii_digit());
-        let path = entry.path();
-        if is_serial && path != dir && keep.as_deref() != Some(path.as_path()) && path.is_dir() {
-            let _ = fs::remove_dir_all(&path);
-        }
-    }
+    remove_releases(&cache, &[Some(&dir), keep.as_ref()])?;
     Ok(dir)
 }
 
+/// recab's lock (`Target::lock` in tools/recab): its holder writes `<pid> <time> <command>` into it.
+const RECAB_LOCK: &str = "/run/lock/recab.lock";
+
+/// Whether another program than the one that started this holds recab's lock: a `recab update`
+/// there may be installing an older release folder. The one that started it needs the new release.
+fn recab_busy_elsewhere() -> bool {
+    use std::io::Read;
+    use std::os::fd::AsRawFd;
+    let Ok(mut file) = fs::File::open(RECAB_LOCK) else {
+        return false;
+    };
+    // SAFETY: flock on a file descriptor this function owns.
+    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_SH | libc::LOCK_NB) } == 0 {
+        return false;
+    }
+    let mut holder = String::new();
+    let _ = file.read_to_string(&mut holder);
+    holder.split(' ').next() != Some(&std::os::unix::process::parent_id().to_string())
+}
+
+/// Remove the release folders in `cache` but those in `keep`; none while another program holds
+/// recab's lock.
+fn remove_releases(cache: &Path, keep: &[Option<&PathBuf>]) -> Result<()> {
+    if recab_busy_elsewhere() {
+        return Ok(());
+    }
+    for entry in fs::read_dir(cache)?.flatten() {
+        let name = entry.file_name();
+        let is_serial = name.to_string_lossy().chars().all(|c| c.is_ascii_digit());
+        let path = entry.path();
+        if is_serial && !keep.contains(&Some(&path)) && path.is_dir() {
+            let _ = fs::remove_dir_all(&path);
+        }
+    }
+    Ok(())
+}
+
+/// Stop before the download when what is still missing of it does not fit, so that it does not
+/// fill the disk and stay there.
+fn require_room(cache: &Path, dir: &Path, m: &crate::release::Manifest) -> Result<()> {
+    let missing = |dir: &Path, name: &str, size: u64| {
+        let length = |file: String| fs::metadata(dir.join(file)).map(|f| f.len()).ok();
+        if length(name.to_owned()) == Some(size) {
+            0
+        } else {
+            size.saturating_sub(length(format!("{name}.part")).unwrap_or(0))
+        }
+    };
+    let need = missing(dir, "base.tar.zst", m.base.size)
+        + missing(dir, "boot.tar.zst", m.boot.size)
+        + missing(dir, "recipes.tar.zst", m.recipes.size);
+    let free = recboot::esp::free_bytes(cache)?;
+    ensure!(
+        need <= free,
+        "the download needs {} MiB more, but {} has {} MiB free; free space there and run this \
+again",
+        need.div_ceil(1024 * 1024),
+        cache.display(),
+        free / (1024 * 1024)
+    );
+    Ok(())
+}
+
+/// Hold the cache folder until the returned file is dropped: two downloads into it at once would
+/// write into one another's partial files. The second waits, then finds the finished files.
+pub fn lock_cache() -> Result<fs::File> {
+    use std::os::fd::AsRawFd;
+    let cache = cache_dir();
+    fs::create_dir_all(&cache).with_context(|| format!("creating {}", cache.display()))?;
+    let folder = fs::File::open(&cache).with_context(|| format!("opening {}", cache.display()))?;
+    // SAFETY: flock on a file descriptor this function owns.
+    if unsafe { libc::flock(folder.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+        eprintln!("recupdate: waiting for another download into {}", cache.display());
+        // SAFETY: as above.
+        if unsafe { libc::flock(folder.as_raw_fd(), libc::LOCK_EX) } != 0 {
+            return Err(std::io::Error::last_os_error())
+                .with_context(|| format!("locking {}", cache.display()));
+        }
+    }
+    Ok(folder)
+}
+
 /// The release's three archives in `dir`: one that is there with the manifest's SHA-256
-/// stays, any other is downloaded. When `base_manifest` and `base_segments` are published
-/// (1.1 -> 1.2+ wire deltas), downloads only changed segments into `<cache>/segments/`
-/// and links them into `<dir>/segments/`; otherwise fetches monolithic `base.tar.zst`.
+/// stays, any other is downloaded.
 pub fn archives(dir: &Path, release: &Verified, report: &Report) -> Result<()> {
     let m = &release.manifest;
-    let has_delta_segments = m
-        .base_manifest
-        .as_ref()
-        .is_some_and(|bm| !bm.url.is_empty() && !bm.sha256.is_empty())
-        && !m.base_segments.is_empty()
-        && m.base_segments
-            .iter()
-            .all(|s| !s.url.is_empty() && !s.sha256.is_empty());
-
     (report.step)(1, "Downloading the base");
     get_archive(dir, "base.tar.zst", &m.base, release.plain_http, report)?;
-    if has_delta_segments {
-        fetch_base_segments(dir, release, report)?;
-    }
     (report.step)(2, "Downloading the boot files");
     get_archive(dir, "boot.tar.zst", &m.boot, release.plain_http, report)?;
     (report.step)(3, "Downloading the recipes");
     get_archive(dir, "recipes.tar.zst", &m.recipes, release.plain_http, report)?;
-    Ok(())
-}
-
-/// Fetch `base-manifest.json` and only the `base_segments` whose content-addressed
-/// SHA-256 is not already present in `<cache>/segments/`.
-fn fetch_base_segments(dir: &Path, release: &Verified, report: &Report) -> Result<()> {
-    let m = &release.manifest;
-    let Some(base_manifest) = m.base_manifest.as_ref() else {
-        return Ok(());
-    };
-    get_archive(
-        dir,
-        "base-manifest.json",
-        base_manifest,
-        release.plain_http,
-        report,
-    )?;
-    let shared_segments = cache_dir().join("segments");
-    let serial_segments = dir.join("segments");
-    fs::create_dir_all(&shared_segments)
-        .with_context(|| format!("creating {}", shared_segments.display()))?;
-    fs::create_dir_all(&serial_segments)
-        .with_context(|| format!("creating {}", serial_segments.display()))?;
-    for seg in &m.base_segments {
-        ensure!(
-            !seg.name.is_empty()
-                && seg.name != "."
-                && seg.name != ".."
-                && !seg.name.contains('/')
-                && !seg.name.contains('\\'),
-            "the release's base segment name {:?} is not a plain filename",
-            seg.name
-        );
-        let key_name = format!("{}.tar.zst", seg.sha256.to_ascii_lowercase());
-        get_archive(
-            &shared_segments,
-            &key_name,
-            &seg.archive(),
-            release.plain_http,
-            report,
-        )?;
-        let src = shared_segments.join(&key_name);
-        let dst = serial_segments.join(format!("{}.tar.zst", seg.name));
-        if dst.exists() {
-            let _ = fs::remove_file(&dst);
-        }
-        if fs::hard_link(&src, &dst).is_err() {
-            fs::copy(&src, &dst).with_context(|| {
-                format!("linking segment {} to {}", src.display(), dst.display())
-            })?;
-        }
-    }
     Ok(())
 }
 

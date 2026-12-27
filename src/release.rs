@@ -110,27 +110,6 @@ impl Part {
     }
 }
 
-/// One content-addressed segment of the base tree for 1.1 -> 1.2+ wire deltas
-/// (e.g. `usr-lib`, `usr-share`, `usr-bin`, `etc`, `other`). Optional: 1.0 -> 1.1
-/// releases omit `base_manifest` and `base_segments` and use monolithic `base`.
-#[derive(Deserialize, Clone)]
-pub struct BaseSegment {
-    pub name: String,
-    pub url: String,
-    pub sha256: String,
-    pub size: u64,
-}
-
-impl BaseSegment {
-    pub fn archive(&self) -> Archive {
-        Archive {
-            url: self.url.clone(),
-            sha256: self.sha256.clone(),
-            size: self.size,
-        }
-    }
-}
-
 #[derive(Deserialize, Clone)]
 pub struct Manifest {
     pub schema: u32,
@@ -140,13 +119,6 @@ pub struct Manifest {
     #[serde(default)]
     pub date: String,
     pub base: Archive,
-    /// Optional 1.1 -> 1.2+ wire-delta base manifest (content-addressed segment index).
-    #[serde(default)]
-    pub base_manifest: Option<Archive>,
-    /// Optional 1.1 -> 1.2+ wire-delta base segments; unchanged segments are reused
-    /// from `/var/cache/recupdate/segments/<sha256>.tar.zst` without re-downloading.
-    #[serde(default)]
-    pub base_segments: Vec<BaseSegment>,
     pub boot: Archive,
     pub recipes: Archive,
     #[serde(default)]
@@ -285,6 +257,11 @@ impl std::fmt::Display for ChannelRejected {
     }
 }
 
+/// Whether no release key fits the signature.
+pub fn is_mismatch(error: &anyhow::Error) -> bool {
+    error.downcast_ref::<crate::trust::NoKeyFits>().is_some()
+}
+
 pub fn is_rejected(error: &anyhow::Error) -> bool {
     error.downcast_ref::<ChannelRejected>().is_some()
 }
@@ -297,11 +274,36 @@ pub fn load_channel(need: crate::trust::Need) -> Result<Verified> {
     let installed = installed()?;
     let trust = crate::trust::load(need)?;
     let url = channel_url(&os.id);
-    let bytes = crate::net::get_bounded(&url, CHANNEL_FILE_LIMIT)?;
     let sig_url = format!("{url}.sig");
-    let sig_text = crate::net::get_bounded(&sig_url, CHANNEL_FILE_LIMIT)?;
-    let (manifest, signer) =
-        verify(&trust, &os, &bytes, &sig_text, &url, &sig_url).context(ChannelRejected)?;
+    let download = || -> Result<(Vec<u8>, Vec<u8>)> {
+        Ok((
+            crate::net::get_bounded(&url, CHANNEL_FILE_LIMIT)?,
+            crate::net::get_bounded(&sig_url, CHANNEL_FILE_LIMIT)?,
+        ))
+    };
+    let check = |(bytes, sig_text): &(Vec<u8>, Vec<u8>)| {
+        verify(&trust, &os, bytes, sig_text, &url, &sig_url)
+    };
+    // The two files are served from a cache of their own each: right after a release is
+    // published one can be new and the other still old. Both once more then.
+    let mut files = download()?;
+    let mut checked = check(&files);
+    if checked.as_ref().is_err_and(is_mismatch) {
+        files = download()?;
+        checked = check(&files);
+    }
+    let (manifest, signer) = checked
+        .map_err(|error| {
+            if is_mismatch(&error) {
+                error.context(
+                    "a release published in the last few minutes can cause this, so try again shortly",
+                )
+            } else {
+                error
+            }
+        })
+        .context(ChannelRejected)?;
+    let (bytes, sig_text) = files;
     if let Some(name) = manifest.channel.as_ref().and_then(|c| c.name.as_deref()) {
         if name != "stable" {
             return Err(anyhow::anyhow!("{url} is the channel {name:?}, not stable; refusing it")
@@ -347,6 +349,11 @@ pub struct State {
 }
 
 impl State {
+    /// Recipe said it: not what stands in when it could not.
+    pub fn answered(&self) -> bool {
+        self.serial.is_some()
+    }
+
     pub fn completed() -> Self {
         Self {
             complete: true,
@@ -373,7 +380,7 @@ pub fn state(installed: &Installed) -> State {
     })
 }
 
-fn read_state(installed: &Installed) -> Result<State> {
+pub fn read_state(installed: &Installed) -> Result<State> {
     let recipe = crate::util::which("recipe").context("'recipe' is not on PATH")?;
     let output = std::process::Command::new(&recipe)
         .args(["--system", "release-state", "--json"])

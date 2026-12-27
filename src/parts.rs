@@ -354,6 +354,13 @@ fn fetch_and_unpack_part(
                 meta.len(),
                 part.size
             );
+            // Checked before anything of it is unpacked.
+            let got = crate::net::sha256_file(&path)?;
+            ensure!(
+                got == want,
+                "{} has SHA-256 {got}, the signed manifest says {want}",
+                path.display()
+            );
             let file =
                 fs::File::open(&path).with_context(|| format!("opening {}", path.display()))?;
             let prog = ProgressReader::new(file, part.size, emit_progress);

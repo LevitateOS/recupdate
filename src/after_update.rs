@@ -155,6 +155,9 @@ fn check() -> Result<()> {
     let stamp = receipt_stamp();
     let state = crate::release::state(&installed);
     let complete = state.unfinished.is_empty();
+    if state.answered() && state.complete {
+        remove_downloads(installed.serial);
+    }
     // The other root of an A/B pair can hold the same release and be complete while this one
     // is not, and the state folder is theirs both.
     if complete && is_checked(installed.serial) {
@@ -199,6 +202,24 @@ fn check() -> Result<()> {
         println!("{}", entry.message());
     }
     Ok(())
+}
+
+/// Remove the archives the installed release was downloaded as: it is installed as a whole, so
+/// nothing reads them again. An update still recorded keeps them.
+fn remove_downloads(serial: u64) {
+    if !matches!(crate::apply::read_intent(), Ok(None)) {
+        return;
+    }
+    let dir = crate::fetch::cache_dir().join(serial.to_string());
+    for name in ["base.tar.zst", "boot.tar.zst", "recipes.tar.zst"] {
+        let path = dir.join(name);
+        match fs::remove_file(&path) {
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+                eprintln!("recupdate after-update: could not remove {}: {error}", path.display());
+            }
+            _ => {}
+        }
+    }
 }
 
 /// Runs Recipe's library check on the booted root and groups its findings by package.

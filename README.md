@@ -29,13 +29,13 @@ cargo build --release -p recupdate
 
 | Command | Who | What |
 | --- | --- | --- |
-| `recupdate check [--json]` | anyone | Fetch the channel file, verify it, say whether a newer release exists, whether the installed one is only partly installed (below), and whether an apply was interrupted. Exit 0 whether or not one exists; non-zero with the reason on stderr when the check failed (without `--json`, an interrupted apply is still named). |
-| `recupdate fetch [--json]` | root | Download the release's `base`, `boot` and `recipes` archives into the cache folder and verify each SHA-256. Interrupted downloads resume. Refuses the installed serial unless that release is only partly installed or `--reinstall` is given. |
+| `recupdate check [--json]` | anyone | Fetch the channel file, verify it, say whether a newer release exists, whether the installed one is only partly installed (below), and whether an apply was interrupted (not one that is running now). Exit 0 whether or not one exists; non-zero with the reason on stderr when the check failed (without `--json`, an interrupted apply is still named). |
+| `recupdate fetch [--json]` | root | Download the release's `base`, `boot` and `recipes` archives into the cache folder and verify each SHA-256. Interrupted downloads resume. A download that does not fit on the disk is not started, and a second one waits for the first. Refuses the installed serial unless that release is only partly installed or `--reinstall` is given. |
 | `recupdate fetch-parts [--json] [--categories a,b] [--from DIR] [--list]` | root | Download the category parts of the release this medium was built from, verify them and unpack them into Recipe's package cache (below). |
 | `recupdate app-updates` | root | Check now and keep the channel's signed app updates (Firefox and the system's own programs) for the installed release; `--json`. Installs nothing (below). |
 | `recupdate notice [--retry]` | root | Run the check, keep the channel's app updates and write `available.json`. It says in the system log when a newer release or a program update waits, when the installed release is only partly installed and when the channel is out of date. Run daily by a timer. A failed check keeps the previous file. When the channel cannot be reached, it says so and exits 0; with `--retry` it exits 75 instead, which the daily jobs use to try again soon. `check = off` in `/etc/recupdate.conf` stops it before it touches the network (below). |
 | `recupdate notify-user` | each user | Read `available.json`; send one desktop notification per new serial (`notify-send`, else `gdbus call`), one when the installed release is only partly installed (asked of Recipe, not read from the file), one per new version of a kept app update, and one per new channel error or stale reason. Its line names the Recab app on an A/B system and the Updater otherwise, decided by the A/B facts (the kernel option, recab's installation record, the root marker), never by whether `/usr/bin/recab` exists: every base carries recab. It also sends one notification per entry of the after-update check of a release the user has not seen. A notification that fails is tried again for 30 seconds (the desktop may not show any yet right after a login); one that still cannot be sent is logged to stderr and the others still go out. |
-| `recupdate after-update` | root, at boot | Once per installed release: run `recipe --system check-libraries --json` and write `after-update.json` (below). Does nothing when `checked-serial` already names the installed serial and the release is complete. It also brings `available.json` up to date with what is installed now, without the network. Never fails: a check that could not run is written into the file and tried again at the next boot. |
+| `recupdate after-update` | root, at boot | Removes the downloaded archives of an installed release that is complete. Once per installed release: run `recipe --system check-libraries --json` and write `after-update.json` (below). Does nothing when `checked-serial` already names the installed serial and the release is complete. It also brings `available.json` up to date with what is installed now, without the network. Never fails: a check that could not run is written into the file and tried again at the next boot. |
 | `recupdate apply [--json]` | root | Install the channel's release on a mutable installation (below). Refuses an A/B installation and names `recab update`. |
 
 `check --json` prints `{"schema":1,"os":…,"installed":{"version","serial"},"available":null | {…},"interrupted":null | {"version","serial"},"restart_needed":true | false | null,"automatic":true | false,"checked_at":…,"channel":{"issued","expires","signer","stale":null | {"reason","since","message"}},"revocations":"checked" | "unchecked" | "no-root-key","revocation_list":{"date","notes":[…]},"app_updates":[{"name","app_version","date","notes","stored"}],"app_update_notes":[…]}`.
@@ -47,12 +47,13 @@ whenever it is run.
 `notice` writes the same report to `available.json`; when the channel is refused (bad
 signature, withdrawn key, wrong `os` or serial) it writes `"channel":{"error":"<one line>"}`
 instead, and when the network or the server fails it keeps the previous file and adds
-`"attempted_at"`.
+`"attempted_at"`, and marks a channel whose `expires` has passed as stale.
 `interrupted` is set while `/var/lib/recupdate/applying.json` exists: an apply began changing
 the system and did not finish, so the updater offers "Finish the update" (which runs
 `recupdate apply`). `apply` puts it into `available.json` as soon as the record is written, and a
 refused channel keeps it. An unreadable record shows as `{"version":"","serial":0}`; `apply` then
-says what is wrong with it.
+says what is wrong with it. While an `apply` runs (it holds
+`/run/lock/recupdate-apply.lock`), `check` says `null`; the kept `available.json` still names it.
 `restart_needed` is true on a system without A/B while what runs is from before the installed
 release: the release record (`/usr/lib/levitate/release.json`) was put in place, or its update
 finished, after this start of the computer. It is null on an A/B system (recab says when to restart), while an apply has not
@@ -88,7 +89,8 @@ With `check = off` it prints
 `recupdate: automatic checks are off (/etc/recupdate.conf: check = off)` on stderr, touches no
 network and exits 0, so the timer or periodic job is not failed. When `available.json`
 exists, its report is kept with `"automatic": false`, so the apps say "Automatic checks are off",
-and the release the last check found is marked as found before the switch. A file that exists but
+and the release the last check found is marked as found before the switch. Its `app_updates` then
+name only what is still kept here: updates signed by a key withdrawn since are dropped. A file that exists but
 cannot be read as a report is left as it is, and the line on stderr names it and the fix.
 
 `recupdate check` ignores the switch: asking by hand is the override, and its report also says
@@ -109,7 +111,9 @@ checked over the exact downloaded bytes against every `*.pub` in the keys folder
 then is the JSON parsed. A `.sig` may hold several lines; one line that verifies with a key
 no list of withdrawn keys names is enough (an empty folder refuses everything). Then
 `schema` must be 1, `os` must equal the os-release `ID`, and `serial` must not be lower
-than the installed one. Archives are downloaded to `<name>.part` (at most the manifest's
+than the installed one. Right after a release is published one of the two files can still be the
+old one, so when no key fits both are downloaded once more; `notice --retry` also waits six
+minutes and tries again before it reports the channel as refused. Archives are downloaded to `<name>.part` (at most the manifest's
 `size`, exactly that at the end), checked against the manifest's SHA-256, then renamed.
 Manifest URLs must be https, except that a channel given as an `http://` address (a local or test channel via `RECUPDATE_CHANNEL_URL`) may list `http://` archives; the public https channel never can. A resumed `apply` checks the cached `release.json` against its
 `.sig` and the keys again.
@@ -117,7 +121,7 @@ Manifest URLs must be https, except that a channel given as an `http://` address
 Withdrawn keys (`docs/release-keys.md`): `channels/revoked.json` (+ `.sig`) next to the
 channel, signed by a root key (`*.root.pub`). Three lists count together: the floor in the
 keys folder (`revoked.json` shipped with the base), the newest list this system verified
-before (`<state>/revoked.json`) and the published one, which is remembered once verified.
+before (`<state>/revoked.signed`, the list with its signature) and the published one, which is remembered once verified.
 A list not signed by a root key, or with a lower serial than one already known, is ignored
 and named in `revocation_list.notes`; an entry naming a root key is ignored. `apply` and
 `fetch` refuse when the published list cannot be checked, with the fact and the way
@@ -157,6 +161,8 @@ the system's own programs (`docs/release-engineering.md`, section 8 items 7 to 9
 - **When.** When the channel's serial is the installed one, or the entry's `min_serial` is not above it.
 - **What is kept.** `notice`, daily, and `app-updates`, by hand, write the set to
   `<state>/app-updates/<serial>/` in one exchange of folders, with `update.json` beside the files.
+  While the online list of withdrawn keys cannot be checked, a new set is not kept (the one
+  kept before stays) and `app-updates` fails; `--skip-revocation-check` keeps it all the same.
   A lower number than the kept one, or the same number with other content, is refused (what `more`
   adds to a set that an older recupdate kept is taken). A channel
   that is refused, out of reach or without `app_updates` changes nothing. `check` never writes.
@@ -225,7 +231,8 @@ Recipe's error output, and an app that is gone does not stop the install):
    are downloaded by Recipe in step 3 and need the network). If its serial is not above the
    installed one and that release is complete, `apply` ends with "up to date" (`done` with `restart_needed: false`).
 2. Write the intent record `/var/lib/recupdate/applying.json` (atomically):
-   `{"schema":1,"version","serial","folder","step":"apply-release"|"boot"}`.
+   `{"schema":1,"version","serial","folder","step":"apply-release"|"boot","reinstall"}`. A resume
+   of a `--reinstall` run is a `--reinstall` run too.
 3. `recipe --system apply-release <folder>` (Recipe targets `/` on a mutable system). The
    record then moves to `"step":"boot"`.
 4. Boot: `boot.tar.zst` is checked against `release.json`'s SHA-256 and unpacked to
@@ -260,8 +267,12 @@ There is no program override: a test that wants another copy puts a folder first
 
 Before step 2, `apply` checks everything the boot step needs: the ESP mounted read-write at
 `/boot`, efivarfs mounted read-write (the installer set `LoaderEntryDefault`, which wins over
-`loader.conf`), and the booted entry found with the running kernel's `root=`. Any of these
-missing fails before anything changes.
+`loader.conf`), and the booted entry found with the running kernel's `root=`. Before every run
+of step 3 it also unpacks `boot.tar.zst`, checks that the initramfs can unlock an encrypted
+root (`--allow-initramfs-without-unlock` goes on without), and that the new kernel has room on
+the ESP, counting the older kernels of this system that the update removes. Any of these
+failing stops before anything more changes. When the ESP has no room beside those older
+kernels, step 4 removes them before it writes the new one.
 
 **Failures.**
 
@@ -287,10 +298,10 @@ complete) and continues with it from step 3.
 | --- | --- |
 | Installed release | `/usr/lib/levitate/release.json` |
 | Public keys | `/usr/share/levitate/release-keys/*.pub` (`*.root.pub`: root keys) and the floor `revoked.json` (+ `.sig`) |
-| Withdrawn keys | `https://raw.githubusercontent.com/LevitateOS/releases/main/channels/revoked.json` (+ `.sig`); remembered in `/var/lib/recupdate/revoked.json` |
+| Withdrawn keys | `https://raw.githubusercontent.com/LevitateOS/releases/main/channels/revoked.json` (+ `.sig`); remembered in `/var/lib/recupdate/revoked.signed` |
 | Channel dates seen | `/var/lib/recupdate/channel-seen.json` |
 | Channel | `https://raw.githubusercontent.com/LevitateOS/releases/main/channels/<os>/stable.json` (+ `.sig`) |
-| Fetched release | `/var/cache/recupdate/<serial>/` (other serial folders are removed after a fetch, except the one an interrupted apply names) |
+| Fetched release | `/var/cache/recupdate/<serial>/` (other serial folders are removed by a fetch, except the one an interrupted apply names, and before the download also except the installed release's while that is partly installed; none are removed while another program holds recab's lock; the after-update check removes the archives of an installed release that is complete) |
 | Last check | `/var/lib/recupdate/available.json` |
 | Kept app updates | `/var/lib/recupdate/app-updates/<serial>/` |
 | Daily check switch | `/etc/recupdate.conf` (optional; `check = on` or `check = off`; mode 0644) |
@@ -321,7 +332,7 @@ channel leaves no stamp, so the next hour tries again, and the systemd service t
 `recupdate-after-update.openrc` (for `/etc/init.d/recupdate-after-update` in the `default`
 runlevel) and `recupdate-notify.desktop` (XDG autostart). The boot never waits for the
 after-update check: the systemd unit is `Type=exec`, ordered before nothing, at idle I/O and
-nice 19; the OpenRC script starts it as a plain background job at nice 19 (not through
+nice 19; the OpenRC script starts it as a plain background job, also at idle I/O and nice 19 (not through
 `start-stop-daemon`, which would make OpenRC track it as a daemon and report it crashed when it
 exits), logging to `/var/log/recupdate-after-update.log`. `recipe --system installed` shows the findings from
 `after-update.json` and does not run the check itself.

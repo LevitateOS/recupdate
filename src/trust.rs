@@ -24,6 +24,9 @@ use crate::release::{KeyFileFault, CHANNEL_FILE_LIMIT, DEFAULT_KEYS_DIR};
 pub const REVOCATION_FILE: &str = "revoked.json";
 pub const DEFAULT_REVOCATION_URL: &str =
     "https://raw.githubusercontent.com/LevitateOS/releases/main/channels/revoked.json";
+/// In the state folder, the list this computer accepted last: its signature's lines, an empty
+/// line, then the list as it was signed. One file, so that a power cut cannot part the two.
+const REMEMBERED: &str = "revoked.signed";
 /// Per OS: the newest `issued` of a channel this machine accepted, and its signer.
 const CHANNEL_SEEN: &str = "channel-seen.json";
 const NO_ROOT_KEY: &str =
@@ -67,6 +70,11 @@ pub fn set_overrides(skip_revocation_check: bool, trust_revoked_key: Option<Stri
         skip_revocation_check: skip_revocation_check || env_skip,
         trust_revoked_key: trust_revoked_key.or(env_trust),
     });
+}
+
+/// `--skip-revocation-check` or its variable was given.
+pub fn skips_revocation_check() -> bool {
+    overrides().skip_revocation_check
 }
 
 fn overrides() -> Overrides {
@@ -295,9 +303,25 @@ impl Trust {
                 reason = if w.reason.is_empty() { "no reason given" } else { &w.reason },
             );
         }
-        bail!("the signature of {what} matches none of the release keys; refusing it");
+        Err(NoKeyFits(what.to_owned()).into())
     }
 }
+
+/// The error of a signature no release key fits.
+#[derive(Debug)]
+pub struct NoKeyFits(String);
+
+impl std::fmt::Display for NoKeyFits {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "the signature of {} matches none of the release keys; refusing it",
+            self.0
+        )
+    }
+}
+
+impl std::error::Error for NoKeyFits {}
 
 pub fn revocation_url() -> String {
     crate::util::env_source("RECUPDATE_REVOCATION_URL")
@@ -348,6 +372,34 @@ fn read_pair(dir: &Path) -> Result<Option<(Vec<u8>, Vec<u8>)>> {
     Ok(Some((bytes, sig)))
 }
 
+/// The list and signature of [`REMEMBERED`].
+fn read_remembered(path: &Path) -> Result<Option<(Vec<u8>, Vec<u8>)>> {
+    let mut sig = match fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
+    };
+    let end = sig
+        .windows(2)
+        .position(|pair| pair == b"\n\n")
+        .with_context(|| format!("{} holds no signature and list", path.display()))?;
+    let list = sig.split_off(end + 2);
+    Ok(Some((list, sig)))
+}
+
+fn remember(path: &Path, list: &[u8], sig: &[u8]) -> Result<()> {
+    let mut both = Vec::new();
+    for line in sig.split(|b| *b == b'\n').map(<[u8]>::trim_ascii) {
+        if !line.is_empty() {
+            both.extend_from_slice(line);
+            both.push(b'\n');
+        }
+    }
+    both.push(b'\n');
+    both.extend_from_slice(list);
+    crate::util::write_atomic(path, &both, 0o644)
+}
+
 /// Build the trust of this run: the keys and the withdrawn keys, checking the online list as
 /// `need` says. With [`Need::Required`], a check that could not be made is an error unless
 /// the override is given.
@@ -368,9 +420,8 @@ pub fn load(need: Need) -> Result<Trust> {
     };
 
     // The list this machine accepted last.
-    let state = crate::check::state_dir();
-    let remembered_path = state.join(REVOCATION_FILE);
-    let remembered = match read_pair(&state) {
+    let remembered_path = crate::check::state_dir().join(REMEMBERED);
+    let remembered = match read_remembered(&remembered_path) {
         Ok(Some((bytes, sig))) => {
             match verify_list(&keys, &bytes, &sig, &remembered_path.display().to_string()) {
                 Ok(list) => Some(list),
@@ -397,10 +448,21 @@ pub fn load(need: Need) -> Result<Trust> {
         notes.push(NO_ROOT_KEY.to_owned());
     } else {
         let url = revocation_url();
-        let fetched = crate::net::get_bounded(&url, CHANNEL_FILE_LIMIT).and_then(|bytes| {
-            let sig = crate::net::get_bounded(&format!("{url}.sig"), CHANNEL_FILE_LIMIT)?;
-            Ok((bytes, sig))
-        });
+        let download = || {
+            crate::net::get_bounded(&url, CHANNEL_FILE_LIMIT).and_then(|bytes| {
+                let sig = crate::net::get_bounded(&format!("{url}.sig"), CHANNEL_FILE_LIMIT)?;
+                Ok((bytes, sig))
+            })
+        };
+        let mut fetched = download();
+        // As with the channel's two files, one can be older than the other right after the
+        // list is published: both once more then.
+        if fetched
+            .as_ref()
+            .is_ok_and(|(bytes, sig)| verify_list(&keys, bytes, sig, &url).is_err())
+        {
+            fetched = download();
+        }
         match fetched {
             Ok((bytes, sig)) => match verify_list(&keys, &bytes, &sig, &url) {
                 Ok(list) => {
@@ -415,14 +477,7 @@ pub fn load(need: Need) -> Result<Trust> {
                     } else {
                         if remembered.is_none() || list.serial > known {
                             // Remembered before any channel is verified with it.
-                            let saved = crate::util::write_atomic(&remembered_path, &bytes, 0o644)
-                                .and_then(|()| {
-                                    crate::util::write_atomic(
-                                        &state.join(format!("{REVOCATION_FILE}.sig")),
-                                        &sig,
-                                        0o644,
-                                    )
-                                });
+                            let saved = remember(&remembered_path, &bytes, &sig);
                             if let Err(error) = saved {
                                 // An unprivileged `check` cannot write the state folder; the
                                 // list still counts for this run.
@@ -434,7 +489,9 @@ pub fn load(need: Need) -> Result<Trust> {
                     }
                 }
                 Err(error) => {
-                    let reason = format!("{error:#}");
+                    let reason = format!(
+                        "{error:#} (a list published in the last few minutes can cause this, so try again shortly)"
+                    );
                     notes.push(format!("ignored the published list: {reason}"));
                     unchecked_reason = Some(reason);
                 }
@@ -582,6 +639,28 @@ fn stale_message(reason: &str, issued: Option<i64>, expires: Option<i64>, expire
         ),
         _ => format!("The update channel may be out of date: {reason}. {tail}"),
     }
+}
+
+/// Mark the `channel` of a kept report as out of date once its expiry date has passed: a
+/// channel that cannot be reached is not asked again to say so.
+pub fn mark_expired(channel: &mut Value) {
+    if !channel["stale"].is_null() {
+        return;
+    }
+    let time = |key: &str| channel[key].as_str().and_then(crate::util::parse_rfc3339);
+    let (Some(issued), Some(expires)) = (time("issued"), time("expires")) else {
+        return;
+    };
+    if crate::util::now_secs() <= expires {
+        return;
+    }
+    let since = channel["expires"].clone();
+    let reason = format!("the channel expired on {}", since.as_str().unwrap_or(""));
+    channel["stale"] = json!({
+        "message": stale_message(&reason, Some(issued), Some(expires), true),
+        "reason": reason,
+        "since": since,
+    });
 }
 
 fn seen_path() -> PathBuf {

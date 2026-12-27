@@ -19,7 +19,13 @@ pub fn report() -> Result<Value> {
     let automatic = crate::release::automatic_check(true)?;
     let state = crate::release::state(&installed);
     let channel = crate::release::load_next(crate::trust::Need::BestEffort, &installed, &state)?;
-    Ok(build_report(&os, &installed, &state, &channel, automatic))
+    let mut report = build_report(&os, &installed, &state, &channel, automatic);
+    // Only in the answer: the kept report names an apply also while it runs, so that the apps
+    // offer to finish it when it is cut off.
+    if crate::apply::running() {
+        report["interrupted"] = Value::Null;
+    }
+    Ok(report)
 }
 
 /// Days from today until the declared support end, when the os-release
@@ -220,7 +226,11 @@ fn build_report(
         "channel": channel.freshness.as_ref().map(|f| f.to_json()),
         "revocations": channel.revocations,
         "revocation_list": { "date": channel.list_date, "notes": channel.revocation_notes },
-        "app_updates": channel.app_updates.json(state),
+        // Without a freshness the channel was not reached: then what is kept here.
+        "app_updates": match channel.freshness {
+            Some(_) => channel.app_updates.json(state),
+            None => crate::app_updates::kept_json(installed, state),
+        },
         "app_update_notes": channel.app_updates.notes,
     })
 }
@@ -324,7 +334,8 @@ pub fn check(json: bool) -> Result<()> {
                         println!("{line}");
                     }
                 }
-                if let Some(line) = interrupted_line(&interrupted()) {
+                let cut_off = interrupted_line(&interrupted()).filter(|_| !crate::apply::running());
+                if let Some(line) = cut_off {
                     println!("{line}");
                 }
                 if let Some(line) = restart_line(restart_needed()) {
@@ -450,8 +461,9 @@ fn write_report(report: &Value) -> Result<()> {
 
 /// Check, keep the channel's app updates and write `available.json`, for
 /// `recupdate app-updates`: asked for by hand, so the switch of the daily check does not matter
-/// and a failed check is an error. Also returns whether the app updates were refused.
-pub fn check_and_keep() -> Result<(Value, bool)> {
+/// and a failed check is an error. Also returns why the channel's app updates were not kept, when
+/// they were not.
+pub fn check_and_keep() -> Result<(Value, Option<&'static str>)> {
     let os = crate::release::os_release()?;
     let installed = crate::release::installed()?;
     let state = crate::release::state(&installed);
@@ -459,18 +471,38 @@ pub fn check_and_keep() -> Result<(Value, bool)> {
     let channel = crate::release::load_channel(crate::trust::Need::BestEffort);
     crate::app_updates::forget_withdrawn()?;
     let mut channel = channel?;
-    keep(&mut channel, &installed)?;
+    let held = keep(&mut channel, &installed)?;
     let report = build_report(&os, &installed, &state, &channel, automatic);
     print_app_update_notes(&report);
-    write_report(&report)?;
-    Ok((report, channel.app_updates.refused()))
+    keep_report(&report, &installed)?;
+    let not_kept = channel.app_updates.refused().or(held);
+    Ok((report, not_kept))
 }
 
-/// Keep the channel's app updates, and see them as kept in the report that follows.
-fn keep(channel: &mut crate::release::Verified, installed: &crate::release::Installed) -> Result<()> {
+/// Write the report of a check. Its network part can take long enough for an update to finish
+/// meanwhile: then the report on disk is brought up to date instead of being replaced by one of
+/// the release before.
+fn keep_report(report: &Value, installed: &crate::release::Installed) -> Result<()> {
+    match crate::release::installed() {
+        Ok(now) if now.serial != installed.serial => refresh(&now, &crate::release::state(&now)),
+        _ => write_report(report),
+    }
+}
+
+/// Keep the channel's app updates, and see them as kept in the report that follows. While the
+/// online list of withdrawn keys is unchecked a new set is not kept: then returns why.
+fn keep(
+    channel: &mut crate::release::Verified,
+    installed: &crate::release::Installed,
+) -> Result<Option<&'static str>> {
+    if channel.revocations == "unchecked" && !crate::trust::skips_revocation_check() {
+        return Ok(channel.app_updates.hold_back().then_some(
+            "the channel's app updates were not kept (see above); what this computer had stays",
+        ));
+    }
     crate::app_updates::store(channel, installed)?;
     channel.app_updates.stored();
-    Ok(())
+    Ok(None)
 }
 
 /// `notice --retry`'s exit code when the channel could not be reached (`EX_TEMPFAIL`).
@@ -510,12 +542,20 @@ pub fn notice(retry: bool) -> Result<()> {
             "recupdate: automatic checks are off ({}: check = off)",
             release::config_path().display()
         );
+        // Needs no network: what a key withdrawn since signed is dropped all the same.
+        if let Err(error) = crate::app_updates::forget_withdrawn() {
+            eprintln!("recupdate: the kept app updates were not checked: {error:#}");
+        }
         if let Some(mut old) = std::fs::read(&path)
             .ok()
             .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
             .filter(Value::is_object)
         {
             old["automatic"] = json!(false);
+            if let Ok(installed) = release::installed() {
+                old["app_updates"] =
+                    crate::app_updates::kept_json(&installed, &release::state(&installed));
+            }
             old["restart_needed"] = json!(restart_needed());
             log_restart(&old);
             if let Ok(os) = release::os_release() {
@@ -549,7 +589,13 @@ pub fn notice(retry: bool) -> Result<()> {
         }
     };
     let state = release::state(&installed);
-    let channel = release::load_next(crate::trust::Need::BestEffort, &installed, &state);
+    let mut channel = release::load_next(crate::trust::Need::BestEffort, &installed, &state);
+    // The background job can wait until a release published just now is served whole, before it
+    // reports the channel as refused.
+    if retry && channel.as_ref().is_err_and(release::is_mismatch) {
+        std::thread::sleep(std::time::Duration::from_secs(6 * 60));
+        channel = release::load_next(crate::trust::Need::BestEffort, &installed, &state);
+    }
     // Nothing about app updates keeps the release check from being reported.
     if let Err(error) = crate::app_updates::forget_withdrawn() {
         eprintln!("recupdate: the kept app updates were not checked: {error:#}");
@@ -593,6 +639,10 @@ pub fn notice(retry: bool) -> Result<()> {
                     old["restart_needed"] = json!(restart_needed());
                     log_restart(&old);
                     set_support(&mut old, &os);
+                    crate::trust::mark_expired(&mut old["channel"]);
+                    if let Some(message) = stale_message(&old) {
+                        eprintln!("recupdate: {message}");
+                    }
                     write_report(&old)?;
                 }
                 if retry
@@ -607,7 +657,7 @@ pub fn notice(retry: bool) -> Result<()> {
             }
         }
     };
-    write_report(&report)?;
+    keep_report(&report, &installed)?;
     if retry && unreached {
         std::process::exit(UNREACHED);
     }
