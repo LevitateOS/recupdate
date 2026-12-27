@@ -11,7 +11,7 @@ window and decides nothing: recab, the mutable updater and the apps call it. Des
 | `recupdate check [--json]` | anyone | Fetch the channel file, verify it, say whether a newer release exists, whether the installed one is only partly installed (below), and whether an apply was interrupted. Exit 0 whether or not one exists; non-zero with the reason on stderr when the check failed. |
 | `recupdate fetch [--json]` | root | Download the release's `base`, `boot` and `recipes` archives into the cache folder and verify each SHA-256. Interrupted downloads resume. Refuses the installed serial unless that release is only partly installed or `--reinstall` is given. |
 | `recupdate fetch-parts [--json] [--categories a,b] [--from DIR] [--list]` | root | Download the category parts of the release this medium was built from, verify them and unpack them into Recipe's package cache (below). |
-| `recupdate app-updates` | root | Check now and keep the channel's signed app updates (Firefox) for the installed release; `--json`. Installs nothing (below). |
+| `recupdate app-updates` | root | Check now and keep the channel's signed app updates (Firefox and the system's own programs) for the installed release; `--json`. Installs nothing (below). |
 | `recupdate notice` | root | Run the check, keep the channel's app updates and write `available.json`. Run daily by a timer. A failed check keeps the previous file. `check = off` in `/etc/recupdate.conf` stops it before it touches the network (below). |
 | `recupdate notify-user` | each user | Read `available.json`; send one desktop notification per new serial (`notify-send`, else `gdbus call`), one when the installed release is only partly installed (asked of Recipe, not read from the file), one per new version of a kept app update, and one per new channel error or stale reason. Its line names the Recab app on an A/B system and the Updater otherwise, decided by the A/B facts (the kernel option, recab's installation record, the root marker), never by whether `/usr/bin/recab` exists: every base carries recab. It also sends one notification per entry of the after-update check of a release the user has not seen. A notification that cannot be sent is logged to stderr and the others still go out. |
 | `recupdate after-update` | root, at boot | Once per installed release: run `recipe --system check-libraries --json` and write `after-update.json` (below). Does nothing when `checked-serial` already names the installed serial and the release is complete. It also brings `available.json` up to date with what is installed now, without the network. Never fails: a check that could not run is written into the file and tried again at the next boot. |
@@ -115,27 +115,29 @@ passed, or when the object is missing. A stale channel is still accepted: `check
 message, `apply` and `fetch` print it as a warning, `notify-user` sends it once per reason,
 and the report carries it in `channel.stale`.
 
-## App updates (Firefox between releases)
+## App updates (single programs between releases)
 
-`stable.json` may carry `app_updates` inside its signed bytes: a newer recipe and pins for
-Firefox, for exactly the release the file names (`docs/release-engineering.md`, section 8 item 7
-and section 10). `src/app_updates.rs` reads it after the checks above.
+`stable.json` may carry `app_updates` inside its signed bytes: newer recipes of Firefox and of
+the system's own programs (`docs/release-engineering.md`, section 8 items 7 to 9 and section 10). `src/app_updates.rs` reads it after the checks above.
 
-- **What is accepted.** Only names in the list in the code (`firefox`); another name is left out
-  and reported, signed or not. Exactly `firefox.rhai` and `firefox.pins`, each once, not empty, at
-  most 32 KiB; an app version, a date, a web address or nothing as notes. Anything else refuses
+- **What is accepted.** Only names in the list in the code (`NAMES`); another name is left out
+  and reported, signed or not. Exactly `NAME.rhai`, and `NAME.pins` for `firefox` and `firewall`,
+  each once, not empty, at most 32 KiB; an app version, a date, a web address or nothing as notes. Anything else refuses
   the whole set.
-- **When.** Only when the channel's serial is the installed one.
+- **Two lists.** `apps`, and `more` with what the recupdate and Recipe of 1.3 cannot take. The entry
+  in `more` counts when both have a program.
+- **When.** When the channel's serial is the installed one, or the entry's `min_serial` is not above it.
 - **What is kept.** `notice`, daily, and `app-updates`, by hand, write the set to
   `<state>/app-updates/<serial>/` in one exchange of folders, with `update.json` beside the files.
-  A lower number than the kept one, or the same number with other content, is refused. A channel
+  A lower number than the kept one, or the same number with other content, is refused (what `more`
+  adds to a set that an older recupdate kept is taken). A channel
   that is refused, out of reach or without `app_updates` changes nothing. `check` never writes.
 - **A withdrawn key.** What a withdrawn key signed is dropped, with its number, so a new key can
-  publish again. An installed Firefox stays; `recipe --system install firefox` puts the
-  release's copy back.
+  publish again. An installed program stays; `recipe --system install NAME` puts the
+  release's copy of Firefox or a group back.
 - **What is offered.** `app_updates` in the report names what is newer than the installed program,
   as `recipe --system release-state --json` gives it (`apps`); a program that is not installed is
-  not offered. Installing is Recipe's: `recipe --system update firefox`.
+  not offered. Installing is Recipe's: `recipe --system update NAME`.
 - **Old folders.** On a mutable install the folders of lower serials are removed. On A/B they
   stay, because the other root may still be of that release.
 

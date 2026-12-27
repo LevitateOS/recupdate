@@ -1,12 +1,16 @@
 //! App updates: a program of the release that may also change between two releases, with an
-//! update signed like one: Firefox, and each of the system's own rec* tools by itself.
+//! update signed like one: Firefox, and each of the system's own programs by itself.
 //! Design: docs/release-engineering.md sections 4 and 8 (items 7 and 8).
 //!
 //! The signed channel file carries them in `app_updates`, for the release it names. One with a
 //! `min_serial` is also for the releases from that serial on, so that a computer which has not
 //! taken the newest release still gets it; without one it needs the release the channel names.
-//! `{"number": N, "apps": [{"name", "app_version", "date", "notes", "files": [{"path", "text"}]}]}`,
-//! where the files are the program's recipe and, for Firefox, its pins. `notice` and `app-updates` (root) keep
+//! `{"number": N, "apps": [{"name", "app_version", "date", "notes", "files": [{"path", "text"}]}],
+//! "more": [...]}`, where the files are the program's recipe and, for one with packages of the
+//! distribution, its pins. `more` has the same entries and counts before `apps`. It is what the
+//! recupdate and the Recipe of 1.3 cannot take: a program that is a group ([`GROUPS`], with its
+//! recipe's own `version`), and a tool that brings more than its programs. 1.3 does not read
+//! `more`, so nothing in it can disturb what it does take. `notice` and `app-updates` (root) keep
 //! an accepted set in `<state>/app-updates/<serial>/`, where Recipe finds it. Nothing here
 //! downloads or installs the program: the person does, with `recipe --system update NAME`.
 //!
@@ -30,10 +34,13 @@ use std::path::{Path, PathBuf};
 
 use crate::release::{Installed, Manifest, State, Verified};
 
-/// The only programs an app update may change (the owner, 2026-12-21 and 2026-12-22). Recipe has
-/// the same list.
-pub const NAMES: [&str; 9] = [
+/// The only programs an app update may change (the owner, 2026-12-21, 2026-12-22 and 2026-12-26).
+/// Recipe has the same list.
+pub const NAMES: [&str; 13] = [
     "firefox",
+    "firewall",
+    "login-screen",
+    "rec-apps",
     "recab",
     "recab-gui",
     "recagent",
@@ -42,7 +49,13 @@ pub const NAMES: [&str; 9] = [
     "recmcp",
     "recupdate",
     "updater-gui",
+    "web-console",
 ];
+/// Those that are a group of the release and not a tool of its base. Their package has the
+/// version of its recipe, a date, which is not the program's.
+const GROUPS: [&str; 5] = ["firefox", "firewall", "login-screen", "rec-apps", "web-console"];
+/// The groups with packages of the distribution, whose recipe has a pins file.
+const WITH_PINS: [&str; 2] = ["firefox", "firewall"];
 /// The record beside the recipe files. Recipe reads it too (`tools/recipe/src/sources.rs`).
 const RECORD: &str = "update.json";
 /// A recipe file is a few KiB, and the whole channel file is at most 64.
@@ -52,12 +65,17 @@ const FILE_LIMIT: usize = 32 * 1024;
 struct Section {
     number: u64,
     apps: Vec<Value>,
+    #[serde(default)]
+    more: Vec<Value>,
 }
 
 #[derive(Deserialize)]
 struct Published {
     name: String,
     app_version: String,
+    /// The recipe's version, of a group without a pins file, which has it otherwise.
+    #[serde(default)]
+    version: Option<String>,
     date: String,
     #[serde(default)]
     notes: String,
@@ -114,6 +132,8 @@ impl Record {
 struct Set {
     record: Record,
     texts: BTreeMap<String, String>,
+    /// The programs that came from `more`.
+    more: Vec<String>,
 }
 
 /// What the app updates of one check come to.
@@ -159,9 +179,8 @@ fn check_app(app: Published) -> Result<(App, BTreeMap<String, String>)> {
                 && app.notes.bytes().all(|b| b.is_ascii_graphic())),
         "the notes of {name} are not an https address"
     );
-    // A tool's recipe names no packages, so it has no pins file, and its version is the tool's.
-    let tool = name != "firefox";
-    let kinds: &[&str] = if tool { &["rhai"] } else { &["rhai", "pins"] };
+    let pins = WITH_PINS.contains(&name.as_str());
+    let kinds: &[&str] = if pins { &["rhai", "pins"] } else { &["rhai"] };
     let wanted: Vec<String> = kinds.iter().map(|kind| format!("{name}.{kind}")).collect();
     let mut texts = BTreeMap::new();
     for file in app.files {
@@ -183,8 +202,12 @@ fn check_app(app: Published) -> Result<(App, BTreeMap<String, String>)> {
     for file in &wanted {
         ensure!(texts.contains_key(file), "{name} brings no {file}");
     }
-    let version = if tool {
+    let version = if !GROUPS.contains(&name.as_str()) {
         app.app_version.clone()
+    } else if !pins {
+        app.version
+            .filter(|version| plain(version))
+            .with_context(|| format!("{name} has no version of its recipe"))?
     } else {
         texts[&wanted[1]]
             .lines()
@@ -233,8 +256,11 @@ fn read_set(
             apps: Vec::new(),
         },
         texts: BTreeMap::new(),
+        more: Vec::new(),
     };
-    for value in section.apps {
+    let mut seen = Vec::new();
+    let more = section.more.into_iter().map(|value| (true, value));
+    for (more, value) in more.chain(section.apps.into_iter().map(|value| (false, value))) {
         let name = value["name"].as_str().context("an app update has no name")?;
         if !NAMES.contains(&name) {
             notes.push(format!(
@@ -243,17 +269,22 @@ fn read_set(
             ));
             continue;
         }
-        ensure!(
-            !set.record.apps.iter().any(|app| app.name == name),
-            "{name} is there twice"
-        );
         let name = name.to_owned();
+        ensure!(!seen.contains(&(more, name.clone())), "{name} is there twice");
+        seen.push((more, name.clone()));
+        // The one in `more` is the newer; the other is for a system that cannot take it.
+        if set.record.apps.iter().any(|app| app.name == name) {
+            continue;
+        }
         let app: Published =
             serde_json::from_value(value).with_context(|| format!("{name} cannot be read"))?;
         if app.min_serial.unwrap_or(m.serial) > serial {
             continue;
         }
         let (app, texts) = check_app(app)?;
+        if more {
+            set.more.push(name);
+        }
         set.record.apps.push(app);
         set.texts.extend(texts);
     }
@@ -267,9 +298,12 @@ fn kept(serial: u64) -> Option<Record> {
     (record.schema == 1 && record.serial == serial).then_some(record)
 }
 
-/// Why `set` may not take the place of `kept`; `Ok` also when it is the same.
-fn follows(set: &Record, kept: Option<&Record>) -> Result<()> {
+/// Why `set` may not take the place of `kept`; `Ok` also when it is the same. Under one number
+/// the content is one, but the recupdate that kept it may have been one that does not read `more`:
+/// what is there may be added to the set, or be newer than in it.
+fn follows(set: &Set, kept: Option<&Record>) -> Result<()> {
     let Some(kept) = kept else { return Ok(()) };
+    let Set { record: set, more, .. } = set;
     ensure!(
         set.place() >= kept.place(),
         "refused the channel's app updates: their number {} (release {}) is lower than {} (release {}), which this computer had before",
@@ -279,7 +313,15 @@ fn follows(set: &Record, kept: Option<&Record>) -> Result<()> {
         kept.place().0
     );
     ensure!(
-        set.place() > kept.place() || set.apps == kept.apps,
+        set.place() > kept.place()
+            || kept.apps.iter().all(|had| {
+                set.apps.iter().any(|app| {
+                    app == had
+                        || (app.name == had.name
+                            && more.contains(&app.name)
+                            && newer(&app.version, &had.version))
+                })
+            }),
         "refused the channel's app updates: number {} is here already with other content",
         set.number
     );
@@ -302,7 +344,7 @@ pub fn offer(
     };
     let set = read_set(value, m, installed.serial, signer, &mut offer.notes)
         .context("refused the channel's app updates")
-        .and_then(|set| follows(&set.record, offer.kept.as_ref()).map(|()| set));
+        .and_then(|set| follows(&set, offer.kept.as_ref()).map(|()| set));
     match set {
         // Nothing for this older release: what is kept for it stays.
         Ok(set) if m.serial > installed.serial && set.record.apps.is_empty() => {}
@@ -359,9 +401,9 @@ impl Offer {
     /// or `recupdate app-updates` has to keep it first.
     pub fn json(&self, state: &State) -> Value {
         let same = |set: &Set| {
-            self.kept
-                .as_ref()
-                .is_some_and(|kept| kept.place() == set.record.place())
+            self.kept.as_ref().is_some_and(|kept| {
+                kept.place() == set.record.place() && kept.apps == set.record.apps
+            })
         };
         match &self.set {
             Some(set) => listed(Some(&set.record), state, same(set)),
@@ -392,6 +434,10 @@ fn title(name: &str) -> &str {
         "firefox" => "Firefox",
         "recab-gui" => "The Recab app",
         "updater-gui" => "The Updater app",
+        "rec-apps" => "The Recipe app (with Recdirstat)",
+        "web-console" => "The web console (recweb)",
+        "login-screen" => "The login screen (reclogin)",
+        "firewall" => "The firewall (recfirewall)",
         name => name,
     }
 }
@@ -464,11 +510,12 @@ pub fn forget_withdrawn() -> Result<()> {
             let names: Vec<&str> = record.apps.iter().map(|app| app.name.as_str()).collect();
             eprintln!(
                 "recupdate: dropped the app updates kept for serial {}: the release key {} that signed them was withdrawn. \
-                 A program already installed from them stays ({}): `recipe --system install firefox` puts the release's own Firefox back, \
-                 and a rec* tool stays until its next update or system release",
+                 A program already installed from them stays ({}): `recipe --system install NAME` puts the release's own back for {}, \
+                 and a tool of the base stays until its next update or system release",
                 record.serial,
                 record.signer,
-                names.join(", ")
+                names.join(", "),
+                GROUPS.join(", ")
             );
         }
     }
@@ -495,10 +542,11 @@ pub fn store(channel: &Verified, installed: &Installed) -> Result<()> {
     );
     let place = dir.join(set.record.serial.to_string());
     let kept = kept(set.record.serial);
-    follows(&set.record, kept.as_ref())?;
+    follows(set, kept.as_ref())?;
     let intact = kept.as_ref().is_some_and(|kept| {
         kept.place() == set.record.place()
             && kept.signer == set.record.signer
+            && kept.apps == set.record.apps
             && kept.apps.iter().flat_map(|app| &app.files).all(|(file, sha)| {
                 fs::read(place.join(file)).is_ok_and(|bytes| sha256(&bytes) == *sha)
             })
