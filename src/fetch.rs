@@ -204,23 +204,24 @@ again",
     Ok(())
 }
 
-/// Hold the cache folder until the returned file is dropped: two downloads into it at once would
+/// Hold the cache lock until the returned file is dropped: two downloads into it at once would
 /// write into one another's partial files. The second waits, then finds the finished files.
 pub fn lock_cache() -> Result<fs::File> {
     use std::os::fd::AsRawFd;
     let cache = cache_dir();
     fs::create_dir_all(&cache).with_context(|| format!("creating {}", cache.display()))?;
-    let folder = fs::File::open(&cache).with_context(|| format!("opening {}", cache.display()))?;
+    let lock_path = cache.join(".lock");
+    let lock = crate::util::open_lock_file(&lock_path)?;
     // SAFETY: flock on a file descriptor this function owns.
-    if unsafe { libc::flock(folder.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+    if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
         eprintln!("recupdate: waiting for another download into {}", cache.display());
         // SAFETY: as above.
-        if unsafe { libc::flock(folder.as_raw_fd(), libc::LOCK_EX) } != 0 {
+        if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX) } != 0 {
             return Err(std::io::Error::last_os_error())
-                .with_context(|| format!("locking {}", cache.display()));
+                .with_context(|| format!("locking {}", lock_path.display()));
         }
     }
-    Ok(folder)
+    Ok(lock)
 }
 
 /// The release's three archives in `dir`: one that is there with the manifest's SHA-256

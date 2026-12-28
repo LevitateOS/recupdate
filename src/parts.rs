@@ -550,6 +550,9 @@ fn copy_buffered<R: Read, W: Write>(reader: &mut R, writer: &mut W, buf: &mut [u
     Ok(total)
 }
 
+/// Maximum decompressed bytes for a part stream (16 GiB), matching `blood/update/parts.blood`.
+const MAX_PART_DECOMPRESSED: u64 = 16 * 1024 * 1024 * 1024;
+
 /// Stream-unpack a `.tar.zst` reader into `dest` while computing its SHA-256 and byte count.
 fn unpack_stream<R: Read>(
     reader: R,
@@ -562,7 +565,8 @@ fn unpack_stream<R: Read>(
     let decoder =
         zstd::stream::read::Decoder::with_buffer(BufReader::with_capacity(STREAM_BUF_SIZE, tee))
             .with_context(|| format!("reading {source_label}"))?;
-    let mut tar = tar::Archive::new(decoder);
+    let bounded = crate::util::BoundedReader::new(decoder, MAX_PART_DECOMPRESSED, source_label);
+    let mut tar = tar::Archive::new(bounded);
     let mut known_dirs = HashSet::new();
     let mut copy_buf = vec![0u8; COPY_BUF_SIZE];
 
@@ -641,7 +645,7 @@ fn unpack_stream<R: Read>(
         }
     }
 
-    let tee = tar.into_inner().finish().into_inner();
+    let tee = tar.into_inner().into_inner().finish().into_inner();
     tee.drain_and_finish()
         .with_context(|| format!("finishing stream for {source_label}"))
 }

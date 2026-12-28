@@ -2,8 +2,9 @@
 
 use anyhow::{Context, Result};
 use std::fs;
-use std::io::Write;
-use std::os::unix::fs::PermissionsExt;
+use std::io::{self, Read, Write};
+use std::os::fd::AsRawFd;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -57,7 +58,11 @@ pub fn parse_rfc3339(text: &str) -> Option<i64> {
         let time = time.split('.').next()?;
         let mut t = time.split(':');
         let (h, min, s): (i64, i64, i64) = (t.next()?.parse().ok()?, t.next()?.parse().ok()?, t.next()?.parse().ok()?);
-        if t.next().is_some() || h > 23 || min > 59 || s > 60 {
+        if t.next().is_some()
+            || !(0..=23).contains(&h)
+            || !(0..=59).contains(&min)
+            || !(0..=60).contains(&s)
+        {
             return None;
         }
         secs += h * 3600 + min * 60 + s;
@@ -101,7 +106,95 @@ pub fn rfc3339(secs: i64) -> String {
     )
 }
 
-/// Write `bytes` to `path` through a temporary file in the same folder and a rename.
+/// Generate 8 random bytes encoded as 16 lowercase hex characters.
+pub fn random_hex8() -> Result<String> {
+    let mut buf = [0u8; 8];
+    let mut done = 0usize;
+    while done < buf.len() {
+        // SAFETY: buf[done..] is valid writable memory for the duration of the call.
+        let n = unsafe {
+            libc::getrandom(
+                buf[done..].as_mut_ptr().cast(),
+                buf.len() - done,
+                0,
+            )
+        };
+        if n < 0 {
+            let err = io::Error::last_os_error();
+            if err.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            let mut f = fs::File::open("/dev/urandom").context("opening /dev/urandom")?;
+            f.read_exact(&mut buf[done..])
+                .context("reading /dev/urandom")?;
+            break;
+        }
+        done += n as usize;
+    }
+    Ok(hex(&buf))
+}
+
+/// Open (or create) a dedicated 0600 lock file without following symlinks and
+/// enforce mode 0600 via `fchmod` on the open descriptor.
+pub fn open_lock_file(path: &Path) -> Result<fs::File> {
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(path)
+        .with_context(|| format!("opening {}", path.display()))?;
+    // SAFETY: `file` owns the open descriptor for the duration of the call.
+    if unsafe { libc::fchmod(file.as_raw_fd(), 0o600) } != 0 {
+        return Err(io::Error::last_os_error())
+            .with_context(|| format!("chmod {}", path.display()));
+    }
+    Ok(file)
+}
+
+/// A `Read` adapter that caps total bytes read from `inner` and fails with an
+/// `io::Error` if the stream exceeds `limit`.
+pub struct BoundedReader<R> {
+    inner: R,
+    read: u64,
+    limit: u64,
+    label: String,
+}
+
+impl<R> BoundedReader<R> {
+    pub fn new(inner: R, limit: u64, label: &str) -> Self {
+        Self {
+            inner,
+            read: 0,
+            limit,
+            label: label.to_owned(),
+        }
+    }
+
+    pub fn into_inner(self) -> R {
+        self.inner
+    }
+}
+
+impl<R: Read> Read for BoundedReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let n = self.inner.read(buf)?;
+        if n > 0 {
+            self.read = self.read.saturating_add(n as u64);
+            if self.read > self.limit {
+                return Err(io::Error::other(format!(
+                    "decompressed stream {} exceeds {} bytes",
+                    self.label, self.limit
+                )));
+            }
+        }
+        Ok(n)
+    }
+}
+
+/// Write `bytes` to `path` through a random temporary file in the same folder
+/// (`O_CREAT | O_EXCL | O_NOFOLLOW` + fd-based `fchmod`) and a rename.
 pub fn write_atomic(path: &Path, bytes: &[u8], mode: u32) -> Result<()> {
     let dir = path.parent().context("path has no folder")?;
     fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
@@ -109,13 +202,39 @@ pub fn write_atomic(path: &Path, bytes: &[u8], mode: u32) -> Result<()> {
         .file_name()
         .context("path has no name")?
         .to_string_lossy();
-    let tmp = dir.join(format!(".{name}.tmp-{}", std::process::id()));
+    let pid = std::process::id();
+    let mut created: Option<(PathBuf, fs::File)> = None;
+    for _ in 0..8 {
+        let suffix = random_hex8()?;
+        let cand = dir.join(format!(".{name}.tmp-{pid}-{suffix}"));
+        match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(mode)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(&cand)
+        {
+            Ok(file) => {
+                created = Some((cand, file));
+                break;
+            }
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(err) => {
+                return Err(err).with_context(|| format!("creating {}", cand.display()));
+            }
+        }
+    }
+    let (tmp, mut file) =
+        created.with_context(|| format!("creating temporary file for {}", path.display()))?;
     let result = (|| -> Result<()> {
-        let mut file =
-            fs::File::create(&tmp).with_context(|| format!("creating {}", tmp.display()))?;
         file.write_all(bytes)?;
         file.sync_all()?;
-        fs::set_permissions(&tmp, fs::Permissions::from_mode(mode))?;
+        // SAFETY: `file` owns the open descriptor for the duration of the call.
+        if unsafe { libc::fchmod(file.as_raw_fd(), mode) } != 0 {
+            return Err(io::Error::last_os_error())
+                .with_context(|| format!("chmod {}", tmp.display()));
+        }
+        drop(file);
         fs::rename(&tmp, path).with_context(|| format!("replacing {}", path.display()))?;
         sync_dir(dir)
     })();
@@ -132,12 +251,12 @@ pub fn sync_dir(dir: &Path) -> Result<()> {
         .with_context(|| format!("syncing {}", dir.display()))
 }
 
-/// The first executable called `name` on PATH.
+/// The first executable called `name` on PATH (skipping relative PATH entries).
 pub fn which(name: &str) -> Option<PathBuf> {
     std::env::var_os("PATH")?
         .to_string_lossy()
         .split(':')
-        .filter(|dir| !dir.is_empty())
+        .filter(|dir| dir.starts_with('/'))
         .map(|dir| Path::new(dir).join(name))
         .find(|path| {
             fs::metadata(path)

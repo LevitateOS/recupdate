@@ -588,12 +588,13 @@ pub fn store(channel: &Verified, installed: &Installed) -> Result<()> {
     // Recipe uses nothing here that others than root can change, whatever the umask was.
     fs::set_permissions(&dir, fs::Permissions::from_mode(0o755))?;
     // One writer at a time, so that a lower number never lands on a higher one.
-    let lock = fs::File::open(&dir)?;
+    let lock_path = dir.join(".lock");
+    let lock = crate::util::open_lock_file(&lock_path)?;
     // SAFETY: the descriptor is open for as long as the call takes.
     ensure!(
         unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX) } == 0,
         "cannot lock {}: {}",
-        dir.display(),
+        lock_path.display(),
         std::io::Error::last_os_error()
     );
     let place = dir.join(set.record.serial.to_string());

@@ -476,7 +476,11 @@ free and {} MiB of older kernels of this system to remove; free space on {ESP_MO
                 let src = files.dir.join(name);
                 let dest = dir.join(name);
                 if name == INITRD_FILE {
-                    let tailored = dir.join(format!(".{INITRD_FILE}.tailored"));
+                    let tsuf = crate::util::random_hex8().unwrap_or_else(|_| "0".to_owned());
+                    let tailored = dir.join(format!(
+                        ".{INITRD_FILE}.tailored-{}-{tsuf}",
+                        std::process::id()
+                    ));
                     match recinit::microcode::tailor_initramfs_for_host(
                         &src,
                         &tailored,
@@ -687,29 +691,50 @@ impl Drop for BootFiles {
     }
 }
 
+/// Maximum decompressed bytes for `boot.tar.zst` (512 MiB), matching `blood/update/boot.blood`.
+const MAX_BOOT_DECOMPRESSED: u64 = 512 * 1024 * 1024;
+
+fn create_random_boot_dir() -> Result<PathBuf> {
+    use std::os::unix::fs::DirBuilderExt;
+    let base = Path::new(BOOT_FILES_DIR);
+    if let Some(parent) = base.parent() {
+        fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
+    }
+    let pid = std::process::id();
+    for _ in 0..8 {
+        let suffix = crate::util::random_hex8()?;
+        let dir = PathBuf::from(format!("{BOOT_FILES_DIR}-{pid}-{suffix}"));
+        match fs::DirBuilder::new().mode(0o700).create(&dir) {
+            Ok(()) => return Ok(dir),
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(anyhow!(e).context(format!("creating {}", dir.display()))),
+        }
+    }
+    bail!("creating temporary boot directory under {}", base.display())
+}
+
 /// Check `boot.tar.zst` against the manifest's SHA-256 and unpack it. It holds exactly two
 /// regular files at its top level, `vmlinuz` and `initramfs.img` (a `./` prefix and a `.`
 /// directory entry are allowed); anything else is refused.
 fn unpack(folder: &Path, manifest: &Manifest) -> Result<BootFiles> {
+    use std::os::unix::fs::OpenOptionsExt;
     let archive = folder.join("boot.tar.zst");
     let want = manifest.boot.sha256.to_ascii_lowercase();
 
     let files = BootFiles {
-        dir: PathBuf::from(BOOT_FILES_DIR),
+        dir: create_random_boot_dir()?,
     };
-    match fs::remove_dir_all(&files.dir) {
-        Err(e) if e.kind() != ErrorKind::NotFound => {
-            return Err(anyhow!(e).context(format!("removing {}", files.dir.display())));
-        }
-        _ => {}
-    }
-    fs::create_dir_all(&files.dir).with_context(|| format!("creating {}", files.dir.display()))?;
     let file = fs::File::open(&archive).with_context(|| format!("opening {}", archive.display()))?;
     let tee = crate::net::TeeSha256::new(file, None);
     let decoder =
         zstd::stream::read::Decoder::with_buffer(std::io::BufReader::with_capacity(256 * 1024, tee))
             .with_context(|| format!("reading {}", archive.display()))?;
-    let mut tar = tar::Archive::new(decoder);
+    let bounded = crate::util::BoundedReader::new(
+        decoder,
+        MAX_BOOT_DECOMPRESSED,
+        &archive.display().to_string(),
+    );
+    let mut tar = tar::Archive::new(bounded);
     let mut found: Vec<String> = Vec::new();
     for entry in tar
         .entries()
@@ -717,7 +742,11 @@ fn unpack(folder: &Path, manifest: &Manifest) -> Result<BootFiles> {
     {
         let mut entry = entry.with_context(|| format!("reading {}", archive.display()))?;
         let path = entry.path()?.to_string_lossy().into_owned();
-        let name = path.trim_start_matches("./").trim_end_matches('/');
+        let mut name = path.as_str();
+        while let Some(rest) = name.strip_prefix("./") {
+            name = rest;
+        }
+        let name = name.trim_end_matches('/');
         let kind = entry.header().entry_type();
         if (name.is_empty() || name == ".") && kind.is_dir() {
             continue;
@@ -732,8 +761,13 @@ fn unpack(folder: &Path, manifest: &Manifest) -> Result<BootFiles> {
             );
         }
         let dest = files.dir.join(name);
-        let mut out =
-            fs::File::create(&dest).with_context(|| format!("creating {}", dest.display()))?;
+        let mut out = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o644)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(&dest)
+            .with_context(|| format!("creating {}", dest.display()))?;
         std::io::copy(&mut entry, &mut out)
             .with_context(|| format!("unpacking {name} from {}", archive.display()))?;
         found.push(name.to_string());
@@ -741,6 +775,7 @@ fn unpack(folder: &Path, manifest: &Manifest) -> Result<BootFiles> {
     // Verify SHA-256 of the entire compressed stream before returning; if it
     // mismatches, `files` drops and removes the unpacked tmpfs directory.
     let (got, _) = tar
+        .into_inner()
         .into_inner()
         .finish()
         .into_inner()
