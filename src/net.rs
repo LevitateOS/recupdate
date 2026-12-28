@@ -1,6 +1,6 @@
 //! HTTP: bounded downloads with ureq (the client Recipe uses).
 
-use anyhow::{bail, ensure, Context, Result};
+use anyhow::{anyhow, ensure, Context, Result};
 use sha2::{Digest, Sha256};
 use std::fs;
 use std::io::{Read, Write};
@@ -141,16 +141,71 @@ pub fn sha256_file(path: &Path) -> Result<String> {
     Ok(crate::util::hex(&hasher.finalize()))
 }
 
+/// The seconds to wait before each further try of a download that was cut.
+const PAUSES: [u64; 4] = [1, 2, 4, 8];
+
+/// Why one try of a download did not finish.
+enum Fail {
+    /// The connection or the server: what has arrived is kept, and another try goes on from there.
+    Cut(anyhow::Error),
+    /// Another try would not help.
+    Final(anyhow::Error),
+}
+
+impl<E: Into<anyhow::Error>> From<E> for Fail {
+    fn from(error: E) -> Self {
+        Fail::Final(error.into())
+    }
+}
+
 /// Download `url` to `part`, resuming with a Range request when `part` exists. The file ends at
 /// exactly `size` bytes. `progress(done)` is called as bytes arrive. Returns the SHA-256 of
 /// the complete file (the resume prefix hashed from disk, the rest while it arrives), so
 /// callers need not read the file back to verify it.
+///
+/// A connection that is cut or stands still is tried again after each of [`PAUSES`]. They are
+/// counted from the first again when another twentieth of the file has arrived, so a server that
+/// sends almost nothing each time does not keep this going.
 pub fn download(
     url: &str,
     part: &Path,
     size: u64,
     progress: &mut dyn FnMut(u64),
 ) -> Result<String> {
+    let length = || fs::metadata(part).map(|m| m.len()).unwrap_or(0);
+    let mut hashed = (0, Sha256::new());
+    let mut counted_at = length();
+    let mut tries = 0;
+    loop {
+        let error = match attempt(url, part, size, &mut hashed, progress) {
+            Ok(sha256) => return Ok(sha256),
+            Err(Fail::Final(error)) => return Err(error),
+            Err(Fail::Cut(error)) => error,
+        };
+        let have = length();
+        if have > counted_at.saturating_add(size / 20) {
+            counted_at = have;
+            tries = 0;
+        }
+        let Some(pause) = PAUSES.get(tries) else {
+            return Err(error.context(
+                "the download did not finish; what has arrived is kept, and the next run goes on from there",
+            ));
+        };
+        tries += 1;
+        eprintln!("recupdate: {error:#}; going on in {pause} s");
+        std::thread::sleep(Duration::from_secs(*pause));
+    }
+}
+
+/// One try of [`download`]. `hashed` is how much of `part` the tries before it have hashed.
+fn attempt(
+    url: &str,
+    part: &Path,
+    size: u64,
+    hashed: &mut (u64, Sha256),
+    progress: &mut dyn FnMut(u64),
+) -> std::result::Result<String, Fail> {
     let mut have = fs::metadata(part).map(|m| m.len()).unwrap_or(0);
     if have > size {
         fs::remove_file(part)?;
@@ -164,7 +219,7 @@ pub fn download(
             fs::File::create(part)?;
             Ok(crate::util::hex(&Sha256::new().finalize()))
         } else {
-            sha256_file(part)
+            Ok(sha256_file(part)?)
         };
     }
     let agent = agent();
@@ -177,9 +232,16 @@ pub fn download(
         Err(ureq::Error::Status(416, _)) if have > 0 => {
             // The partial file does not fit what the server has; start over.
             fs::remove_file(part)?;
-            return download(url, part, size, progress);
+            return attempt(url, part, size, hashed, progress);
         }
-        Err(e) => return Err(describe(e, url)),
+        // Refused: asking again gets the same answer, unless the server only has no time now.
+        Err(ureq::Error::Status(code, response)) if code < 500 && code != 429 => {
+            return Err(Fail::Final(describe(
+                ureq::Error::Status(code, response),
+                url,
+            )));
+        }
+        Err(e) => return Err(Fail::Cut(describe(e, url))),
     };
     let resumed = response.status() == 206;
     let mut file = if resumed {
@@ -190,10 +252,12 @@ pub fn download(
     };
     // Hash the resumed prefix from disk, then the arriving bytes, so the
     // caller gets the whole-file digest without re-reading the file.
-    let mut hasher = Sha256::new();
-    if resumed && have > 0 {
-        let mut existing = fs::File::open(part)?;
-        std::io::copy(&mut existing, &mut hasher)?;
+    if !resumed || hashed.0 != have {
+        *hashed = (0, Sha256::new());
+        if resumed {
+            let mut existing = fs::File::open(part)?;
+            hashed.0 = std::io::copy(&mut existing, &mut hashed.1)?;
+        }
     }
     let mut reader = response.into_reader().take(size - have + 1);
     let mut done = have;
@@ -202,7 +266,8 @@ pub fn download(
     loop {
         let n = reader
             .read(&mut buf)
-            .with_context(|| format!("reading {url}"))?;
+            .with_context(|| format!("reading {url}"))
+            .map_err(Fail::Cut)?;
         if n == 0 {
             break;
         }
@@ -210,10 +275,13 @@ pub fn download(
         if done > size {
             drop(file);
             let _ = fs::remove_file(part);
-            bail!("{url} sent more than the {size} bytes the manifest names");
+            return Err(Fail::Final(anyhow!(
+                "{url} sent more than the {size} bytes the manifest names"
+            )));
         }
         file.write_all(&buf[..n])?;
-        hasher.update(&buf[..n]);
+        hashed.1.update(&buf[..n]);
+        hashed.0 = done;
         if last.elapsed() >= Duration::from_millis(250) {
             progress(done);
             last = Instant::now();
@@ -221,9 +289,10 @@ pub fn download(
     }
     file.flush()?;
     progress(done);
-    ensure!(
-        done == size,
-        "{url} ended after {done} of {size} bytes; run fetch again to resume"
-    );
-    Ok(crate::util::hex(&hasher.finalize()))
+    if done != size {
+        return Err(Fail::Cut(anyhow!(
+            "{url} ended after {done} of {size} bytes"
+        )));
+    }
+    Ok(crate::util::hex(&std::mem::take(&mut hashed.1).finalize()))
 }
