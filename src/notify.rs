@@ -1,6 +1,7 @@
 //! `recupdate notify-user`: one desktop notification per new serial per user, one per state of this
 //! computer that waits for the person (`states::Computer::notice`), one per new channel warning (a stale channel or a refused one), and one per program the after-update
-//! check of a new release found broken (`recupdate after-update`).
+//! check of a new release found broken (`recupdate after-update`). Then `recipe notify-user` tells of
+//! program updates.
 
 use anyhow::{bail, Context, Result};
 use std::fs;
@@ -163,6 +164,24 @@ fn after_update() -> Result<()> {
 }
 
 pub fn run() -> Result<()> {
+    let own = releases();
+    // Program updates are Recipe's to tell of, whatever became of these.
+    if let Some(recipe) = crate::util::which("recipe") {
+        match Command::new(recipe).arg("notify-user").status() {
+            Ok(status) if status.success() => {}
+            Ok(status) => {
+                eprintln!("recupdate: notify-user: Recipe's notice of program updates ended with {status}")
+            }
+            Err(error) => {
+                eprintln!("recupdate: notify-user: Recipe's notice was not started: {error}")
+            }
+        }
+    }
+    own
+}
+
+/// What there is to tell of system releases.
+fn releases() -> Result<()> {
     // One failed notification must not stop the others: log it and carry on.
     if let Err(error) = after_update() {
         eprintln!("recupdate: notify-user: the after-update notices were not shown: {error:#}");

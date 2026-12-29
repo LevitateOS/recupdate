@@ -481,7 +481,7 @@ const UNREACHED: i32 = 75;
 /// machine exits 1: unreadable `/etc/os-release`, a release record that exists but is
 /// damaged, a damaged release key file, a state folder that cannot be written.
 pub fn notice(retry: bool) -> Result<()> {
-    use crate::release::{self, KeyFileFault};
+    use crate::release;
     if !release::automatic_check(false)? {
         // No network at all: the switch is read before anything else. The last report stays
         // for what it still says, but it no longer describes a check that will run again.
@@ -507,6 +507,44 @@ pub fn notice(retry: bool) -> Result<()> {
         return Ok(());
     }
     release::os_release()?;
+    let own = look(retry);
+    // The same daily job looks for program updates, which are Recipe's; what this one found
+    // changes nothing about them.
+    let programs = refresh_programs();
+    let unreached = own? || programs;
+    if retry && unreached {
+        std::process::exit(UNREACHED);
+    }
+    Ok(())
+}
+
+/// Start `recipe refresh system`; whether nothing answered it. Where Recipe is not installed
+/// there are no program updates.
+fn refresh_programs() -> bool {
+    let Some(recipe) = crate::util::which("recipe") else {
+        return false;
+    };
+    let status = std::process::Command::new(recipe)
+        .args(["refresh", "system"])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .status();
+    match status {
+        Ok(status) if status.success() => false,
+        Ok(status) => {
+            eprintln!("recupdate: Recipe's look for program updates ended with {status}");
+            status.code() == Some(UNREACHED)
+        }
+        Err(error) => {
+            eprintln!("recupdate: could not start Recipe's look for program updates: {error}");
+            false
+        }
+    }
+}
+
+/// Look for a newer system release and write the report; whether nothing answered.
+fn look(retry: bool) -> Result<bool> {
+    use crate::release::{self, KeyFileFault};
     let here = match Here::read(false) {
         Ok(here) => here,
         Err(error) => {
@@ -516,18 +554,18 @@ pub fn notice(retry: bool) -> Result<()> {
                 .is_some_and(|io| io.kind() == std::io::ErrorKind::NotFound);
             if missing {
                 eprintln!("recupdate: no update check: {error:#}");
-                return Ok(());
+                return Ok(false);
             }
             return Err(error);
         }
     };
-    let look = || release::load_next(crate::trust::Need::BestEffort, &here.installed, &here.state);
-    let mut channel = look();
+    let ask = || release::load_next(crate::trust::Need::BestEffort, &here.installed, &here.state);
+    let mut channel = ask();
     // The background job can wait until a release published just now is served whole, before it
     // reports the channel as refused.
     if retry && channel.as_ref().is_err_and(release::is_mismatch) {
         std::thread::sleep(std::time::Duration::from_secs(6 * 60));
-        channel = look();
+        channel = ask();
     }
     let unreached = match channel {
         Ok(channel) => {
@@ -554,8 +592,5 @@ pub fn notice(retry: bool) -> Result<()> {
             )
         }
     };
-    if retry && unreached {
-        std::process::exit(UNREACHED);
-    }
-    Ok(())
+    Ok(unreached)
 }
