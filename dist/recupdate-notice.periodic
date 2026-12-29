@@ -4,12 +4,16 @@
 # computer that is off at night.
 stamp=/var/lib/recupdate/notice.stamp
 [ -z "$(find "$stamp" -mmin -1440 2>/dev/null)" ] || exit 0
-# Spread the load: wait a random time of up to ten minutes. Short, for a computer that is not on
-# for long.
-sleep "$(( $(od -An -N2 -tu2 /dev/urandom | tr -d ' ') % 600 ))"
-# Its lines go to the system log: crond keeps none of a job's output.
-lines=$(/usr/bin/recupdate notice --retry 2>&1)
-status=$?
-[ -z "$lines" ] || printf '%s\n' "$lines" | logger -t recupdate -p daemon.info
-[ "$status" -eq 0 ] || exit "$status"
-mkdir -p "${stamp%/*}" && touch "$stamp"
+# Spread the load: wait a random time of up to ten minutes in the background so
+# other /etc/periodic/hourly jobs are not blocked by run-parts. Guard with flock
+# so overlapping hourly ticks never stack.
+(
+    flock -n 9 || exit 0
+    sleep "$(( $(od -An -N2 -tu2 /dev/urandom | tr -d ' ') % 600 ))"
+    # Its lines go to the system log: crond keeps none of a job's output.
+    lines=$(/usr/bin/recupdate notice --retry 2>&1)
+    status=$?
+    [ -z "$lines" ] || printf '%s\n' "$lines" | logger -t recupdate -p daemon.info
+    [ "$status" -eq 0 ] || exit "$status"
+    mkdir -p "${stamp%/*}" && touch "$stamp"
+) 9>/run/recupdate-notice.lock >/dev/null 2>&1 &
