@@ -1,6 +1,5 @@
-//! `recupdate notify-user`: one desktop notification per new serial per user, one when the
-//! installed release is only partly installed, one per new version of an app update, one per new
-//! channel warning (a stale channel or a refused one), and one per program the after-update
+//! `recupdate notify-user`: one desktop notification per new serial per user, one per state of this
+//! computer that waits for the person (`states::Computer::notice`), one per new channel warning (a stale channel or a refused one), and one per program the after-update
 //! check of a new release found broken (`recupdate after-update`).
 
 use anyhow::{bail, Context, Result};
@@ -8,6 +7,9 @@ use std::fs;
 use std::path::PathBuf;
 use std::process::Command;
 use std::time::{Duration, Instant};
+
+use crate::release::State;
+use crate::states::{self, Begun, Computer, Facts};
 
 fn memory_dir() -> PathBuf {
     let base = std::env::var_os("XDG_STATE_HOME")
@@ -78,7 +80,10 @@ fn warn(report: &serde_json::Value) -> Result<()> {
             .as_str()
             .filter(|state| *state == "ending" || *state == "ended")?;
         let state = if state == "ending" { "ending" } else { "ended" };
-        Some((state, report["support_end"].as_str().unwrap_or("").to_owned()))
+        Some((
+            state,
+            report["support_end"].as_str().unwrap_or("").to_owned(),
+        ))
     });
     if let Some((state, end)) = local {
         let end = end.as_str();
@@ -95,16 +100,6 @@ fn warn(report: &serde_json::Value) -> Result<()> {
                 "Support for this release line {verb} on {end}. Update to the latest release to stay supported."
             ),
         )?;
-    }
-    Ok(())
-}
-
-/// One notification per new version of an app update that is kept and not installed. Asked of
-/// Recipe and the kept set here, not read from the report: it may be installed since.
-fn app_updates(installed: &crate::release::Installed, state: &crate::release::State) -> Result<()> {
-    for (key, title, body) in crate::app_updates::notices(installed, state) {
-        let name = key.split(' ').next().unwrap_or_default();
-        notify_once(&memory_dir().join(format!("last-app-update-{name}")), &key, &title, &body)?;
     }
     Ok(())
 }
@@ -199,60 +194,54 @@ pub fn run() -> Result<()> {
         ("the updater", "recupdate apply")
     };
     let installed = crate::release::installed()?;
-    let state = if crate::after_update::is_checked_matching_receipt(installed.serial)
-        && !crate::app_updates::has_kept(installed.serial)
-    {
-        crate::release::State::completed()
+    let state = if crate::after_update::is_checked_matching_receipt(installed.serial) {
+        State::completed(installed.serial)
     } else {
         crate::release::state(&installed)
     };
-    if let Err(error) = app_updates(&installed, &state) {
-        eprintln!("recupdate: notify-user: the app update was not shown: {error:#}");
-    }
-    // Asked here too: the report may be from before the last start.
-    if crate::check::restart_needed() == Some(true) {
-        if let Err(error) = notify_once(
-            &memory_dir().join("last-restart"),
-            &installed.serial.to_string(),
-            &format!("{name} {} is installed", installed.version),
-            "Restart the computer, so that the updated kernel and services run.",
-        ) {
-            eprintln!("recupdate: notify-user: the restart notice was not shown: {error:#}");
+    // Worked out here, not read from the report: that may be from before the last start, and the
+    // boot job that brings it up to date may still run when the first person logs in.
+    let facts = Facts::read();
+    let computer = states::computer(&facts, &installed, &state);
+    let newer =
+        states::newer(&report, &installed).filter(|serial| match (computer, &facts.begun) {
+            // Not news while it is being installed, or when finishing the update brings it.
+            (Computer::Installing, _) => false,
+            (_, Begun::Recorded(intent)) => *serial > intent.serial,
+            (_, Begun::No | Begun::Unreadable) => true,
+        });
+    let begun = match &facts.begun {
+        Begun::Recorded(intent) => intent.serial,
+        Begun::No | Begun::Unreadable => installed.serial,
+    };
+    // Where this user's memory of it is; a release told of as new is told of again when it is
+    // partly installed.
+    let (memory, key) = match computer {
+        Computer::Installing | Computer::Settled => ("", String::new()),
+        Computer::CutOffFiles => ("last-cut-off", format!("{begun} files")),
+        Computer::CutOffBoot => ("last-cut-off", format!("{begun} boot")),
+        Computer::PartlyInstalled => ("last-notified", format!("{} unfinished", installed.serial)),
+        Computer::RestartDue => ("last-restart", installed.serial.to_string()),
+    };
+    // Installing the newer release finishes a partly installed one too.
+    let told_by_newer = computer == Computer::PartlyInstalled && newer.is_some();
+    let notice = computer
+        .notice(&name, &installed.version, app, command)
+        .filter(|_| !told_by_newer);
+    if let Some((title, body)) = notice {
+        if let Err(error) = notify_once(&memory_dir().join(memory), &key, &title, &body) {
+            eprintln!("recupdate: notify-user: the notice \"{title}\" was not shown: {error:#}");
         }
     }
-    let newer = report["available"]["serial"]
-        .as_u64()
-        .filter(|serial| *serial > installed.serial);
-    let (seen, title, body) = if let Some(serial) = newer {
+    if let Some(serial) = newer {
         let version = report["available"]["version"].as_str().unwrap_or("");
-        (
-            serial.to_string(),
-            format!("{name} {version} is available"),
-            format!("Open {app} to update."),
-        )
-    } else if !state.unfinished.is_empty() {
-        // Asked of Recipe here, not read from the report: the boot job that brings that up to
-        // date may still run when the first person logs in. A release this user was told of as
-        // new is told of again.
-        (
-            format!("{} unfinished", installed.serial),
-            format!("{name} {} is partly installed", installed.version),
-            format!("The system itself is updated; the desktop programs still have to be. Open {app} to finish the update, or run {command} as root."),
-        )
-    } else {
-        return Ok(());
-    };
-
-    let memory = memory_file();
-    if fs::read_to_string(&memory).is_ok_and(|text| text.trim() == seen) {
-        return Ok(());
+        notify_once(
+            &memory_file(),
+            &serial.to_string(),
+            &format!("{name} {version} is available"),
+            &format!("Open {app} to update."),
+        )?;
     }
-    send(&title, &body)?;
-    if let Some(dir) = memory.parent() {
-        fs::create_dir_all(dir)?;
-    }
-    fs::write(&memory, format!("{seen}\n"))
-        .with_context(|| format!("writing {}", memory.display()))?;
     Ok(())
 }
 

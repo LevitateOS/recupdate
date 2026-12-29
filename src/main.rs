@@ -1,4 +1,5 @@
-//! recupdate: the one program that talks to the release channel.
+//! recupdate: finds, checks, fetches and installs system releases. Updates of single programs are
+//! Recipe's.
 //! Design: docs/release-engineering.md (sections 5 and 10).
 
 // std's println! and eprintln! panic when nothing reads the line any more (a closed window or
@@ -18,7 +19,6 @@ macro_rules! eprintln {
 }
 
 mod after_update;
-mod app_updates;
 mod apply;
 mod boot;
 mod check;
@@ -27,10 +27,11 @@ mod net;
 mod notify;
 mod parts;
 mod release;
-mod trust;
+mod states;
 mod util;
 
 use clap::{Parser, Subcommand};
+use recipe_signed::trust;
 
 #[derive(Parser)]
 #[command(
@@ -57,6 +58,9 @@ enum Cmd {
     Check {
         #[arg(long)]
         json: bool,
+        /// Ask nobody: how this computer stands now, and what the last check found.
+        #[arg(long)]
+        offline: bool,
     },
     /// Download the release's files into the cache folder and verify them (root).
     Fetch {
@@ -85,12 +89,11 @@ enum Cmd {
         #[arg(long)]
         list: bool,
     },
-    /// Check now for updates of the programs that may change between releases (Firefox), and
-    /// keep them for `recipe --system update` (root). Installs nothing; `notice` does the same
-    /// every day.
+    /// Gone: it only names what to run instead.
+    #[command(hide = true)]
     AppUpdates {
-        #[arg(long)]
-        json: bool,
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        rest: Vec<String>,
     },
     /// Run the check and write available.json (root; run daily by a timer).
     Notice {
@@ -123,12 +126,16 @@ enum Cmd {
 
 fn main() {
     let cli = Cli::parse();
-    trust::set_overrides(cli.skip_revocation_check, cli.trust_revoked_key.clone());
+    trust::start(
+        "recupdate",
+        cli.skip_revocation_check,
+        cli.trust_revoked_key.clone(),
+    );
     let reinstall = |flag: bool| {
         flag || std::env::var("RECUPDATE_REINSTALL").is_ok_and(|v| !v.is_empty() && v != "0")
     };
     let result = match cli.cmd {
-        Cmd::Check { json } => check::check(json),
+        Cmd::Check { json, offline } => check::check(json, offline),
         Cmd::Fetch {
             json,
             reinstall: flag,
@@ -144,7 +151,9 @@ fn main() {
             from,
             list,
         }),
-        Cmd::AppUpdates { json } => app_updates::run(json),
+        Cmd::AppUpdates { rest: _ } => Err(anyhow::anyhow!(
+            "updates of single programs are Recipe's: run `recipe refresh` as root, then `recipe --system updates`"
+        )),
         Cmd::Notice { retry } => check::notice(retry),
         Cmd::NotifyUser => notify::run(),
         Cmd::AfterUpdate => after_update::run(),

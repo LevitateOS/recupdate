@@ -1,6 +1,6 @@
 [package]
 name = "recupdate"
-version = "0.4.0"
+version = "0.5.0"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
@@ -14,16 +14,12 @@ path = "src/main.rs"
 
 [dependencies]
 anyhow = { workspace = true }
-base64 = "0.22"
 clap = { workspace = true }
-# Ed25519 verification of raw 32-byte keys: the ring ureq's TLS already links. ed25519-dalek
-# would vendor der/spki/pkcs8, whose PEM test fixtures the builder's key-material guard refuses.
-ring = "0.17"
+# Which signatures count, the signed channel and the HTTP client: the rules Recipe shares.
+recipe-signed = { path = "../recipe/signed" }
 serde = { workspace = true }
 serde_json = { workspace = true }
 sha2 = { workspace = true }
-# The same HTTP client and TLS stack Recipe uses.
-ureq = { version = "2", features = ["native-certs"] }
 libc = { workspace = true }
 # boot.tar.zst of a release (`apply`); the same versions recab and Recipe use.
 tar = "0.4"

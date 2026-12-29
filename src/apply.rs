@@ -23,7 +23,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::fs;
 use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::{Command, Stdio};
 
 use crate::release::Manifest;
@@ -32,7 +32,11 @@ const STEPS: u32 = 5;
 /// The intent record's file name, in the state folder.
 const INTENT: &str = "applying.json";
 /// One `apply` at a time.
-const LOCK: &str = "/run/lock/recupdate-apply.lock";
+const DEFAULT_LOCK: &str = "/run/lock/recupdate-apply.lock";
+
+fn lock_path() -> PathBuf {
+    crate::util::env_path("RECUPDATE_APPLY_LOCK", DEFAULT_LOCK)
+}
 
 /// The record of an apply that has begun changing the system.
 #[derive(Serialize, Deserialize, Clone)]
@@ -179,11 +183,11 @@ pub fn run(json: bool, reinstall: bool, allow_initramfs_without_unlock: bool) ->
 /// Hold the apply lock until the returned file is dropped.
 fn lock() -> Result<fs::File> {
     use std::os::fd::AsRawFd;
-    let path = Path::new(LOCK);
+    let path = lock_path();
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
     }
-    let file = crate::util::open_lock_file(path)?;
+    let file = crate::util::open_lock_file(&path)?;
     // SAFETY: flock on a file descriptor this function owns.
     if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
         anyhow::bail!("another `recupdate apply` is running");
@@ -191,15 +195,25 @@ fn lock() -> Result<fs::File> {
     Ok(file)
 }
 
-/// Whether an `apply` runs now: it holds the lock. A lock file that is missing or cannot be read
-/// counts as free. The lock taken to see it is let go at once.
+/// Whether an `apply` runs now: it holds the lock. Read from the kernel's list, because only root
+/// may open the lock file and anyone may ask; so nothing is taken that a starting `apply` needs.
 pub fn running() -> bool {
-    use std::os::fd::AsRawFd;
-    let Ok(file) = fs::File::open(LOCK) else {
+    use std::os::unix::fs::MetadataExt;
+    let (Ok(file), Ok(locks)) = (fs::metadata(lock_path()), fs::read_to_string("/proc/locks"))
+    else {
         return false;
     };
-    // SAFETY: flock on a file descriptor this function owns.
-    unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_SH | libc::LOCK_NB) != 0 }
+    let id = format!(
+        "{:02x}:{:02x}:{}",
+        libc::major(file.dev()),
+        libc::minor(file.dev()),
+        file.ino()
+    );
+    // `1: FLOCK  ADVISORY  WRITE 4711 00:1a:123 0 EOF`; one that waits has `->` after the number.
+    locks.lines().any(|line| {
+        let fields: Vec<&str> = line.split_whitespace().collect();
+        matches!(fields[..], [_, "FLOCK", _, "WRITE", _, file, ..] if file == id)
+    })
 }
 
 /// Download and verify the channel's release into the cache, with nested reporting.
@@ -252,7 +266,20 @@ fn apply(report: Report, reinstall: bool, allow_initramfs_without_unlock: bool) 
         "recupdate apply must run as root"
     );
     crate::boot::require_mutable()?;
-    let _lock = lock()?;
+    let ended = {
+        let _lock = lock()?;
+        apply_locked(report, reinstall, allow_initramfs_without_unlock)
+    };
+    // Whoever watches the kept report hears of the end, whichever it was, once the lock is free.
+    refresh_report();
+    ended
+}
+
+fn apply_locked(
+    report: Report,
+    reinstall: bool,
+    allow_initramfs_without_unlock: bool,
+) -> Result<()> {
     // Holding the lock, no other apply can own these temp files, so they are leftovers.
     remove_stale_temps();
     // Everything the boot step needs is checked before the first change.
@@ -460,6 +487,7 @@ fn apply(report: Report, reinstall: bool, allow_initramfs_without_unlock: bool) 
         run_child(report, command).map_err(recorded)?;
         intent.step = Step::Boot;
         write_intent(&intent).map_err(recorded)?;
+        refresh_report();
     } else {
         report.step(3, "Applying the release to this system (already done)");
     }
@@ -540,7 +568,10 @@ fn run_child(report: Report, mut command: Command) -> Result<()> {
         .spawn()
         .with_context(|| format!("cannot run {shown}"))?;
     let stdout = child.stdout.take().context("the child's stdout")?;
-    let errors = child.stderr.take().map(|stderr| std::thread::spawn(|| pass_on(stderr)));
+    let errors = child
+        .stderr
+        .take()
+        .map(|stderr| std::thread::spawn(|| pass_on(stderr)));
     let mut failure = None;
     for line in BufReader::new(stdout).lines() {
         let line = line.with_context(|| format!("reading the output of {shown}"))?;

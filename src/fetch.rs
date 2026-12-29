@@ -190,8 +190,8 @@ fn require_room(cache: &Path, dir: &Path, m: &crate::release::Manifest) -> Resul
         }
     };
     let need = missing(dir, "base.tar.zst", m.base.size)
-        + missing(dir, "boot.tar.zst", m.boot.size)
-        + missing(dir, "recipes.tar.zst", m.recipes.size);
+        .saturating_add(missing(dir, "boot.tar.zst", m.boot.size))
+        .saturating_add(missing(dir, "recipes.tar.zst", m.recipes.size));
     let free = recboot::esp::free_bytes(cache)?;
     ensure!(
         need <= free,
@@ -214,7 +214,10 @@ pub fn lock_cache() -> Result<fs::File> {
     let lock = crate::util::open_lock_file(&lock_path)?;
     // SAFETY: flock on a file descriptor this function owns.
     if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
-        eprintln!("recupdate: waiting for another download into {}", cache.display());
+        eprintln!(
+            "recupdate: waiting for another download into {}",
+            cache.display()
+        );
         // SAFETY: as above.
         if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX) } != 0 {
             return Err(std::io::Error::last_os_error())
@@ -233,7 +236,13 @@ pub fn archives(dir: &Path, release: &Verified, report: &Report) -> Result<()> {
     (report.step)(2, "Downloading the boot files");
     get_archive(dir, "boot.tar.zst", &m.boot, release.plain_http, report)?;
     (report.step)(3, "Downloading the recipes");
-    get_archive(dir, "recipes.tar.zst", &m.recipes, release.plain_http, report)?;
+    get_archive(
+        dir,
+        "recipes.tar.zst",
+        &m.recipes,
+        release.plain_http,
+        report,
+    )?;
     Ok(())
 }
 

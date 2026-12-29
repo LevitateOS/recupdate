@@ -1,14 +1,16 @@
-//! The manifest, the keys, the signature and the installed release.
+//! A release's manifest from the channel or a folder, and the installed release. Whether a
+//! signature counts is Recipe's `signed` library's answer.
 
 use anyhow::{ensure, Context, Result};
+pub use recipe_signed::channel::{is_mismatch, is_rejected, KeyFileFault};
+use recipe_signed::channel::{read_local, ChannelRejected, Signed, CHANNEL_FILE_LIMIT};
+pub use recipe_signed::{os_release, OsRelease};
 use serde::Deserialize;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-pub const DEFAULT_KEYS_DIR: &str = "/usr/share/levitate/release-keys";
 pub const DEFAULT_RELEASE_FILE: &str = "/usr/lib/levitate/release.json";
 pub const DEFAULT_CONFIG_FILE: &str = "/etc/recupdate.conf";
-pub const CHANNEL_FILE_LIMIT: u64 = 64 * 1024;
 
 /// The settings file, `/etc/recupdate.conf` (or `RECUPDATE_CONFIG`, for tests).
 pub fn config_path() -> PathBuf {
@@ -129,15 +131,14 @@ pub struct Manifest {
     /// it counts as fresh. Never in a release's own `release.json`.
     #[serde(default)]
     pub channel: Option<crate::trust::ChannelInfo>,
-    /// Beside `channel`, never in a release's own `release.json`: the signed app updates for
-    /// this release, read by `app_updates` so that a bad one never costs the release check.
-    #[serde(default)]
-    pub app_updates: Option<serde_json::Value>,
 }
 
 impl Manifest {
     pub fn download_bytes(&self) -> u64 {
-        self.base.size + self.boot.size + self.recipes.size
+        self.base
+            .size
+            .saturating_add(self.boot.size)
+            .saturating_add(self.recipes.size)
     }
 }
 
@@ -158,43 +159,30 @@ pub struct Verified {
     pub revocation_notes: Vec<String>,
     /// How fresh the channel is (channel files only; `None` for a release's own manifest).
     pub freshness: Option<crate::trust::Freshness>,
-    /// What the channel's app updates come to (channel files only; empty otherwise).
-    pub app_updates: crate::app_updates::Offer,
 }
 
-pub struct OsRelease {
-    pub id: String,
-    pub name: String,
-    /// The support end of this release line (`SUPPORT_END`, `YYYY-MM-DD`),
-    /// when the variant declares one.
-    pub support_end: Option<String>,
+impl Verified {
+    fn new(
+        manifest: Manifest,
+        signed: Signed,
+        trust: &crate::trust::Trust,
+        plain_http: bool,
+        freshness: Option<crate::trust::Freshness>,
+    ) -> Self {
+        Self {
+            manifest,
+            bytes: signed.bytes,
+            sig: signed.sig,
+            plain_http,
+            revocations: trust.revocations(),
+            list_date: trust.list_date.clone(),
+            revocation_notes: trust.notes.clone(),
+            freshness,
+        }
+    }
 }
 
-pub fn os_release() -> Result<OsRelease> {
-    let text = fs::read_to_string("/etc/os-release")
-        .or_else(|_| fs::read_to_string("/usr/lib/os-release"))
-        .context("cannot read /etc/os-release or /usr/lib/os-release")?;
-    let field = |key: &str| {
-        text.lines().find_map(|line| {
-            let value = line.strip_prefix(key)?.strip_prefix('=')?;
-            Some(
-                value
-                    .trim()
-                    .trim_matches(|c| c == '"' || c == '\'')
-                    .to_owned(),
-            )
-        })
-    };
-    let id = field("ID").context("os-release has no ID")?;
-    let name = field("NAME").unwrap_or_else(|| id.clone());
-    let support_end = field("SUPPORT_END").filter(|v| !v.is_empty());
-    Ok(OsRelease {
-        id,
-        name,
-        support_end,
-    })
-}
-
+#[derive(Clone)]
 pub struct Installed {
     pub os: String,
     pub version: String,
@@ -235,37 +223,6 @@ pub fn channel_url(os_id: &str) -> String {
     })
 }
 
-/// Marks the error of a release key file that exists but cannot be used: a fault of this
-/// machine, unlike a missing key folder or channel.
-#[derive(Debug)]
-pub struct KeyFileFault;
-
-impl std::fmt::Display for KeyFileFault {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "a release key file is damaged")
-    }
-}
-
-/// Marks a channel that was downloaded and refused: its signature, a withdrawn signer, its
-/// schema, its OS or its serial. `notice` reports it; being offline is not this.
-#[derive(Debug)]
-pub struct ChannelRejected;
-
-impl std::fmt::Display for ChannelRejected {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "the channel was refused")
-    }
-}
-
-/// Whether no release key fits the signature.
-pub fn is_mismatch(error: &anyhow::Error) -> bool {
-    error.downcast_ref::<crate::trust::NoKeyFits>().is_some()
-}
-
-pub fn is_rejected(error: &anyhow::Error) -> bool {
-    error.downcast_ref::<ChannelRejected>().is_some()
-}
-
 /// Download the channel file and its `.sig`, verify the signature over the exact bytes, then
 /// parse and check schema, OS and serial; then judge how fresh it is (a warning only). The
 /// online list of withdrawn keys is checked as `need` says.
@@ -274,40 +231,14 @@ pub fn load_channel(need: crate::trust::Need) -> Result<Verified> {
     let installed = installed()?;
     let trust = crate::trust::load(need)?;
     let url = channel_url(&os.id);
-    let sig_url = format!("{url}.sig");
-    let download = || -> Result<(Vec<u8>, Vec<u8>)> {
-        Ok((
-            crate::net::get_bounded(&url, CHANNEL_FILE_LIMIT)?,
-            crate::net::get_bounded(&sig_url, CHANNEL_FILE_LIMIT)?,
-        ))
-    };
-    let check = |(bytes, sig_text): &(Vec<u8>, Vec<u8>)| {
-        verify(&trust, &os, bytes, sig_text, &url, &sig_url)
-    };
-    // The two files are served from a cache of their own each: right after a release is
-    // published one can be new and the other still old. Both once more then.
-    let mut files = download()?;
-    let mut checked = check(&files);
-    if checked.as_ref().is_err_and(is_mismatch) {
-        files = download()?;
-        checked = check(&files);
-    }
-    let (manifest, signer) = checked
-        .map_err(|error| {
-            if is_mismatch(&error) {
-                error.context(
-                    "a release published in the last few minutes can cause this, so try again shortly",
-                )
-            } else {
-                error
-            }
-        })
-        .context(ChannelRejected)?;
-    let (bytes, sig_text) = files;
+    let signed = recipe_signed::channel::fetch(&trust, &url)?;
+    let manifest = parse(&os, &signed.bytes, &url).context(ChannelRejected)?;
     if let Some(name) = manifest.channel.as_ref().and_then(|c| c.name.as_deref()) {
         if name != "stable" {
-            return Err(anyhow::anyhow!("{url} is the channel {name:?}, not stable; refusing it")
-                .context(ChannelRejected));
+            return Err(
+                anyhow::anyhow!("{url} is the channel {name:?}, not stable; refusing it")
+                    .context(ChannelRejected),
+            );
         }
     }
     if manifest.serial < installed.serial {
@@ -318,32 +249,24 @@ pub fn load_channel(need: crate::trust::Need) -> Result<Verified> {
         )
         .context(ChannelRejected));
     }
-    let freshness = crate::trust::freshness(&os.id, manifest.channel.as_ref(), &signer, &trust);
-    let app_updates = crate::app_updates::offer(&trust, &installed, &manifest, &signer);
-    Ok(Verified {
-        plain_http: url.starts_with("http://"),
+    let freshness =
+        crate::trust::freshness(&os.id, manifest.channel.as_ref(), &signed.signer, &trust);
+    Ok(Verified::new(
         manifest,
-        bytes,
-        sig: sig_text,
-        revocations: trust.revocations(),
-        list_date: trust.list_date.clone(),
-        revocation_notes: trust.notes.clone(),
-        freshness: Some(freshness),
-        app_updates,
-    })
+        signed,
+        &trust,
+        url.starts_with("http://"),
+        Some(freshness),
+    ))
 }
 
 /// What Recipe says of the installed release (`recipe --system release-state`).
-#[derive(Deserialize, Default)]
+#[derive(Deserialize, Default, Clone)]
 pub struct State {
     /// The packages still of an earlier release: the base is this release's, they are not.
     pub unfinished: Vec<String>,
     /// Nothing of the release is left to install.
     pub complete: bool,
-    /// The installed versions of the programs an app update may change; none from a Recipe that
-    /// knows no app updates.
-    #[serde(default)]
-    pub apps: std::collections::BTreeMap<String, String>,
     schema_version: u32,
     serial: Option<u64>,
 }
@@ -354,9 +277,11 @@ impl State {
         self.serial.is_some()
     }
 
-    pub fn completed() -> Self {
+    /// What Recipe said of the release `serial` before, when nothing has changed since.
+    pub fn completed(serial: u64) -> Self {
         Self {
             complete: true,
+            serial: Some(serial),
             ..Default::default()
         }
     }
@@ -373,7 +298,6 @@ pub fn state(installed: &Installed) -> State {
         State {
             unfinished: Vec::new(),
             complete: true,
-            apps: Default::default(),
             schema_version: 1,
             serial: None,
         }
@@ -472,26 +396,27 @@ pub fn load_medium_release(from: Option<&Path>) -> Result<Verified> {
         os.id
     );
     let trust = crate::trust::load(need)?;
-    let (bytes, sig_text, what, sig_what, plain_http) = match from {
-        Some(dir) => {
-            let read = |name: &str| -> Result<(Vec<u8>, String)> {
-                let path = dir.join(name);
-                Ok((read_local(&path, name)?, path.display().to_string()))
-            };
-            let (bytes, what) = read("release.json")?;
-            let (sig, sig_what) = read("release.json.sig")?;
-            (bytes, sig, what, sig_what, false)
-        }
+    let (signed, what, plain_http) = match from {
+        Some(dir) => (
+            verify_folder(&trust, dir)?,
+            dir.join("release.json").display().to_string(),
+            false,
+        ),
         None => {
             let base = release_base_url(&os.id, installed.serial);
             let url = format!("{base}release.json");
             let sig_url = format!("{url}.sig");
-            let bytes = crate::net::get_bounded(&url, CHANNEL_FILE_LIMIT)?;
-            let sig = crate::net::get_bounded(&sig_url, CHANNEL_FILE_LIMIT)?;
-            (bytes, sig, url, sig_url, base.starts_with("http://"))
+            let bytes = recipe_signed::net::get_bounded(&url, CHANNEL_FILE_LIMIT)?;
+            let sig = recipe_signed::net::get_bounded(&sig_url, CHANNEL_FILE_LIMIT)?;
+            let signer = trust.verify(&bytes, &sig, &url, &sig_url)?;
+            (
+                Signed { bytes, sig, signer },
+                url,
+                base.starts_with("http://"),
+            )
         }
     };
-    let (manifest, _) = verify(&trust, &os, &bytes, &sig_text, &what, &sig_what)?;
+    let manifest = parse(&os, &signed.bytes, &what)?;
     eprintln!("recupdate: {}", trust.list_line());
     ensure!(
         manifest.serial == installed.serial,
@@ -499,31 +424,27 @@ pub fn load_medium_release(from: Option<&Path>) -> Result<Verified> {
         manifest.serial,
         installed.serial
     );
-    Ok(Verified {
-        plain_http,
-        manifest,
-        bytes,
-        sig: sig_text,
-        revocations: trust.revocations(),
-        list_date: trust.list_date.clone(),
-        revocation_notes: trust.notes.clone(),
-        freshness: None,
-        app_updates: Default::default(),
-    })
+    Ok(Verified::new(manifest, signed, &trust, plain_http, None))
 }
 
-/// Check a manifest's signature over its exact bytes against the trusted keys that are not
-/// withdrawn, then parse it and check its schema and OS. `what` and `sig_what` name the two
-/// files in messages. Returns the manifest and the signer's name.
-fn verify(
-    trust: &crate::trust::Trust,
-    os: &OsRelease,
-    bytes: &[u8],
-    sig_text: &[u8],
-    what: &str,
-    sig_what: &str,
-) -> Result<(Manifest, String)> {
-    let signer = trust.verify(bytes, sig_text, what, sig_what)?;
+/// `release.json` of the folder `dir`, its signature by `release.json.sig` checked.
+fn verify_folder(trust: &crate::trust::Trust, dir: &Path) -> Result<Signed> {
+    let path = dir.join("release.json");
+    let sig_path = dir.join("release.json.sig");
+    let bytes = read_local(&path, "release.json")?;
+    let sig = read_local(&sig_path, "release.json.sig")?;
+    let signer = trust.verify(
+        &bytes,
+        &sig,
+        &path.display().to_string(),
+        &sig_path.display().to_string(),
+    )?;
+    Ok(Signed { bytes, sig, signer })
+}
+
+/// Read a manifest whose signature was checked, and check its schema and OS. `what` names it in
+/// messages.
+fn parse(os: &OsRelease, bytes: &[u8], what: &str) -> Result<Manifest> {
     let manifest: Manifest = serde_json::from_slice(bytes)
         .with_context(|| format!("{what} is not a release manifest"))?;
     ensure!(
@@ -537,20 +458,7 @@ fn verify(
         manifest.os,
         os.id
     );
-    Ok((manifest, signer))
-}
-
-/// A release's manifest or signature from a folder: `name`'s file, read only up to
-/// [`CHANNEL_FILE_LIMIT`].
-fn read_local(path: &Path, name: &str) -> Result<Vec<u8>> {
-    let meta = fs::metadata(path)
-        .with_context(|| format!("cannot read {} (the folder must hold {name})", path.display()))?;
-    ensure!(
-        meta.is_file() && meta.len() <= CHANNEL_FILE_LIMIT,
-        "{} is not a file of at most {CHANNEL_FILE_LIMIT} bytes",
-        path.display()
-    );
-    fs::read(path).with_context(|| format!("reading {}", path.display()))
+    Ok(manifest)
 }
 
 /// The manifest of a release `fetch` left in `dir`, its signature checked again against the
@@ -564,28 +472,12 @@ pub fn load_fetched(dir: &Path) -> Result<Verified> {
     let os = os_release()?;
     // A resume needs no network: the floor and the remembered list decide.
     let trust = crate::trust::load(crate::trust::Need::Offline)?;
-    let path = dir.join("release.json");
-    let sig_path = dir.join("release.json.sig");
-    let bytes = read_local(&path, "release.json")?;
-    let sig_text = read_local(&sig_path, "release.json.sig")?;
-    let (manifest, _) = verify(
-        &trust,
+    let signed = verify_folder(&trust, dir)?;
+    let manifest = parse(
         &os,
-        &bytes,
-        &sig_text,
-        &path.display().to_string(),
-        &sig_path.display().to_string(),
+        &signed.bytes,
+        &dir.join("release.json").display().to_string(),
     )?;
     eprintln!("recupdate: {}", trust.list_line());
-    Ok(Verified {
-        plain_http: false,
-        manifest,
-        bytes,
-        sig: sig_text,
-        revocations: trust.revocations(),
-        list_date: trust.list_date.clone(),
-        revocation_notes: trust.notes.clone(),
-        freshness: None,
-        app_updates: Default::default(),
-    })
+    Ok(Verified::new(manifest, signed, &trust, false, None))
 }

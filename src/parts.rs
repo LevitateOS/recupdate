@@ -180,7 +180,10 @@ fn go(args: Args) -> Result<()> {
     let emit_step = |n: u32, text: &str| {
         let _g = out_lock.lock().unwrap_or_else(|e| e.into_inner());
         if json {
-            println!("{}", json!({"event":"step","n":n,"of":total_steps,"text":text}));
+            println!(
+                "{}",
+                json!({"event":"step","n":n,"of":total_steps,"text":text})
+            );
         } else if !args.list {
             eprintln!("[{n}/{total_steps}] {text}");
         }
@@ -334,8 +337,7 @@ fn fetch_and_unpack_part(
     // into the cache, then rename into place in O(1).
     let stage_dir = recipe_cache.join(format!(".part-stage-{}", part.name));
     let _ = fs::remove_dir_all(&stage_dir);
-    fs::create_dir_all(&stage_dir)
-        .with_context(|| format!("creating {}", stage_dir.display()))?;
+    fs::create_dir_all(&stage_dir).with_context(|| format!("creating {}", stage_dir.display()))?;
     let _stage_guard = StageGuard(stage_dir.clone());
 
     match from_dir {
@@ -448,14 +450,15 @@ fn merge_staged(stage_dir: &Path, dest: &Path, known_dirs: &mut HashSet<PathBuf>
                 let folder = make_dirs(dest, parent, known_dirs)?;
                 let target = folder.join(rel.file_name().context("staged entry has no name")?);
                 match fs::symlink_metadata(&target) {
-                    Ok(m) if m.is_dir() => bail!(
-                        "{} is a folder where a part holds a file",
-                        target.display()
-                    ),
+                    Ok(m) if m.is_dir() => {
+                        bail!("{} is a folder where a part holds a file", target.display())
+                    }
                     Ok(_) => fs::remove_file(&target)
                         .with_context(|| format!("replacing {}", target.display()))?,
                     Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-                    Err(e) => return Err(e).with_context(|| format!("reading {}", target.display())),
+                    Err(e) => {
+                        return Err(e).with_context(|| format!("reading {}", target.display()))
+                    }
                 }
                 fs::rename(&src_path, &target).with_context(|| {
                     format!("moving {} to {}", src_path.display(), target.display())
@@ -537,7 +540,11 @@ fn link_stays_inside(at: &Path, target: &Path) -> bool {
     true
 }
 
-fn copy_buffered<R: Read, W: Write>(reader: &mut R, writer: &mut W, buf: &mut [u8]) -> io::Result<u64> {
+fn copy_buffered<R: Read, W: Write>(
+    reader: &mut R,
+    writer: &mut W,
+    buf: &mut [u8],
+) -> io::Result<u64> {
     let mut total = 0u64;
     loop {
         let n = reader.read(buf)?;
@@ -616,9 +623,8 @@ fn unpack_stream<R: Read>(
                 .open(&target)
                 .with_context(|| format!("creating {}", target.display()))?;
             let size = entry.header().size()?;
-            let copied = copy_buffered(&mut entry, &mut out, &mut copy_buf).with_context(|| {
-                format!("unpacking {} from {source_label}", rel.display())
-            })?;
+            let copied = copy_buffered(&mut entry, &mut out, &mut copy_buf)
+                .with_context(|| format!("unpacking {} from {source_label}", rel.display()))?;
             ensure!(
                 copied == size,
                 "{source_label} ends inside {}",

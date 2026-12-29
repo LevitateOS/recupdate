@@ -51,17 +51,19 @@ pub fn ab_fact() -> Result<Option<String>> {
     let cmdline = fs::read_to_string(CMDLINE).with_context(|| format!("reading {CMDLINE}"))?;
     let record = PathBuf::from(format!("{STATE_MOUNT}/lib/recab/installation.json"));
     let marker = Path::new("/").join(IMMUTABLE_CONFIG);
-    Ok(if cmdline.split_whitespace().any(|w| w == IMMUTABLE_OPTION) {
-        Some(format!(
-            "the kernel command line carries {IMMUTABLE_OPTION}"
-        ))
-    } else if exists(&record)? {
-        Some(format!("{} exists", record.display()))
-    } else if exists(&marker)? {
-        Some(format!("{} exists", marker.display()))
-    } else {
-        None
-    })
+    Ok(
+        if cmdline.split_whitespace().any(|w| w == IMMUTABLE_OPTION) {
+            Some(format!(
+                "the kernel command line carries {IMMUTABLE_OPTION}"
+            ))
+        } else if exists(&record)? {
+            Some(format!("{} exists", record.display()))
+        } else if exists(&marker)? {
+            Some(format!("{} exists", marker.display()))
+        } else {
+            None
+        },
+    )
 }
 
 /// Refuse an A/B installation, naming `recab update` ([`ab_fact`]).
@@ -161,7 +163,10 @@ fn loader_with_default(text: Option<&str>, entry: &str) -> String {
         ),
         None => lines.push("timeout 1".to_string()),
     }
-    if !lines.iter().any(|line| key_value(line).is_some_and(|(key, _)| key == "editor")) {
+    if !lines
+        .iter()
+        .any(|line| key_value(line).is_some_and(|(key, _)| key == "editor"))
+    {
         lines.push("editor 0".to_string());
     }
     lines.join("\n") + "\n"
@@ -724,11 +729,14 @@ fn unpack(folder: &Path, manifest: &Manifest) -> Result<BootFiles> {
     let files = BootFiles {
         dir: create_random_boot_dir()?,
     };
-    let file = fs::File::open(&archive).with_context(|| format!("opening {}", archive.display()))?;
+    let file =
+        fs::File::open(&archive).with_context(|| format!("opening {}", archive.display()))?;
     let tee = crate::net::TeeSha256::new(file, None);
-    let decoder =
-        zstd::stream::read::Decoder::with_buffer(std::io::BufReader::with_capacity(256 * 1024, tee))
-            .with_context(|| format!("reading {}", archive.display()))?;
+    let decoder = zstd::stream::read::Decoder::with_buffer(std::io::BufReader::with_capacity(
+        256 * 1024,
+        tee,
+    ))
+    .with_context(|| format!("reading {}", archive.display()))?;
     let bounded = crate::util::BoundedReader::new(
         decoder,
         MAX_BOOT_DECOMPRESSED,

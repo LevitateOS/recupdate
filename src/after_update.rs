@@ -170,7 +170,10 @@ fn check() -> Result<()> {
     }
     let (entries, error) = match check_libraries() {
         Ok(entries) => (entries, None),
-        Err(error) => (Vec::new(), Some(format!("the library check could not run: {error:#}"))),
+        Err(error) => (
+            Vec::new(),
+            Some(format!("the library check could not run: {error:#}")),
+        ),
     };
     let report = Report {
         schema: 1,
@@ -215,7 +218,10 @@ fn remove_downloads(serial: u64) {
         let path = dir.join(name);
         match fs::remove_file(&path) {
             Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
-                eprintln!("recupdate after-update: could not remove {}: {error}", path.display());
+                eprintln!(
+                    "recupdate after-update: could not remove {}: {error}",
+                    path.display()
+                );
             }
             _ => {}
         }
