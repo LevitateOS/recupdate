@@ -313,6 +313,10 @@ replaced the base (above all after a move to a new Fedora or Alpine branch), it 
 packages of Recipe's system receipt whose programs need a library the new base no longer
 has, with the way forward Recipe gives. It warns only; it never undoes the update.
 
+## Package
+
+[recupdate.rhai](recupdate.rhai) is its Recipe package. There is one archive for systemd and one for OpenRC, each the installed tree: the tree LevitateOS's `install-tools` recipe makes of this program and [dist/](dist/) without the release keys, and `usr/share/licenses/recupdate/` with `LICENSE-MIT`, `LICENSE-APACHE` and the build's `THIRD-PARTY-LICENSES.txt`. The links that switch a service on are relative in the archive; Recipe refuses an absolute one.
+
 ## The previous kernel
 
 After `apply`, the kernel you came from stays in the boot menu as the second entry. Its modules stay on the system too: Recipe moves them to a package of their own, `previous-kernel`. Only one previous kernel is kept; the next update replaces it.
