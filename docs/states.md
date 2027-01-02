@@ -28,8 +28,9 @@ their own, which are recab's (`docs/states.md` there).
 | C2 | `cut_off_files` | the record `applying.json` is there and the files are not all in, or it cannot be read |
 | C3 | `cut_off_boot` | the record is there, the files are all in, and the boot entry is not written |
 | C4 | `partly_installed` | Recipe's `release-state` names packages in `unfinished` |
-| C5 | `restart_due` | what runs is from before the installed release (`restart_needed` is true) |
-| C6 | `settled` | none of these |
+| C5 | `fallback_kernel` | On a mutable install, `LoaderEntrySelected` names an older kernel entry than the installed release's |
+| C6 | `restart_due` | what runs is from before the installed release (`restart_needed` is true) |
+| C7 | `settled` | none of these |
 
 | | Title | For a person | For an agent | Main button |
 |---|---|---|---|---|
@@ -37,13 +38,16 @@ their own, which are recab's (`docs/states.md` there).
 | C2 | An update did not finish | Some files of this system are new and some are old. Finish the update. | An `apply` stopped before all files were in. Run `recupdate apply` as root; it goes on where it stopped. | Finish the update |
 | C3 | An update did not finish | The new files are installed, but the computer still starts with the kernel from before. Finish the update. | The files are in and the boot entry is not written. Run `recupdate apply` as root before a restart; it does only that step. | Finish the update |
 | C4 | Partly installed | The system itself is updated; some programs still have to be. Finish the update. | The packages in `available.unfinished` are of the release before. Run `recab update` (A/B) or `recupdate apply` (one root) as root. | Finish the update |
-| C5 | Restart to finish | The update is installed. Restart the computer, so that the updated kernel and services run. | The release is installed, and what runs is from before it. Tell the person to restart; do not restart by yourself. | Restart |
-| C6 | (none) | (none) | Nothing waits on this computer. | none |
+| C5 | Running the previous kernel | This computer started with an older kernel entry instead of the installed release's kernel. Restart to try the updated kernel, or run `recupdate apply --reinstall` as root to repair it. | The installed release is newer than `fallback_kernel`. Check boot logs for why the newer kernel did not start before restarting or reinstalling. | Restart |
+| C6 | Restart to finish | The update is installed. Restart the computer, so that the updated kernel and services run. | The release is installed, and what runs is from before it. Tell the person to restart; do not restart by yourself. | Restart |
+| C7 | (none) | (none) | Nothing waits on this computer. | none |
 
 - A program newer than the one in the release is settled, not a fault. Nothing here compares versions of programs.
-- An A/B system is never C1, C2, C3 or C5: `recupdate apply` refuses there, and recab says what is written to the
-  other root and when to restart.
+- An A/B system is never C1, C2, C3, C5 or C6: `recupdate apply` refuses there, and recab says what is written to the
+  other root and when to restart. On A/B, `staged_in_other` (`{"slot","serial"}` or `null`) reports when an update is
+  already staged in the other root so callers avoid duplicate "available" notices.
 - `restart_needed` stays a field of its own, because it can also be true in C4.
+- `fallback_kernel` is `null` unless C5 holds, in which case it names the booted entry id.
 - `packages_known` is false when Recipe could not say which packages are left. Then C4 cannot be told, and
   recupdate says so on stderr.
 

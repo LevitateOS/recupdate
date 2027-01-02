@@ -46,16 +46,12 @@ pub fn run(args: Args) -> Result<()> {
     let json = args.json;
     match go(args) {
         Ok(()) => Ok(()),
-        Err(error) => {
+        Err(err) => {
+            let err = crate::stop::or_stopped(err);
             if json {
-                let line = format!("{error:#}")
-                    .lines()
-                    .next()
-                    .unwrap_or("failed")
-                    .to_owned();
-                println!("{}", json!({"event":"failed","error":line}));
+                println!("{}", crate::error::failed_json(&err));
             }
-            Err(error)
+            Err(err)
         }
     }
 }
@@ -191,7 +187,10 @@ fn go(args: Args) -> Result<()> {
     let emit_progress = |done: u64, total: u64| {
         if json {
             let _g = out_lock.lock().unwrap_or_else(|e| e.into_inner());
-            println!("{}", json!({"event":"progress","done":done,"total":total}));
+            println!(
+                "{}",
+                json!({"event":"progress","done":done,"total":total,"phase":"download","source":"recupdate"})
+            );
         }
     };
 
@@ -245,6 +244,14 @@ fn go(args: Args) -> Result<()> {
                 let last_reported_done = &last_reported_done;
                 s.spawn(move || {
                     while !failed.load(Ordering::Relaxed) {
+                        if let Err(err) = crate::stop::check() {
+                            failed.store(true, Ordering::Relaxed);
+                            let mut guard = first_err.lock().unwrap_or_else(|e| e.into_inner());
+                            if guard.is_none() {
+                                *guard = Some(err);
+                            }
+                            break;
+                        }
                         let idx = next_idx.fetch_add(1, Ordering::Relaxed);
                         if idx >= pending.len() {
                             break;

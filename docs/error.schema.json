@@ -1,0 +1,25 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "recupdate error class and exit code contract",
+  "type": "object",
+  "required": ["event", "error", "class", "code"],
+  "properties": {
+    "event": { "const": "failed" },
+    "error": { "type": "string" },
+        "class": {
+          "type": ["string", "null"],
+          "enum": [
+            "permission",
+            "backend_unavailable",
+            "state_or_detection",
+            "partial_update",
+            "stopped",
+            null
+          ]
+        },
+        "code": {
+          "type": "integer",
+          "enum": [1, 13, 20, 21, 22, 23]
+        }
+  }
+}

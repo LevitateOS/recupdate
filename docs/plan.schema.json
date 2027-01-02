@@ -1,0 +1,65 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "recupdate apply --dry-run --json plan",
+  "type": "object",
+  "required": [
+    "schema",
+    "mode",
+    "up_to_date",
+    "reinstall",
+    "installed",
+    "target",
+    "booted_entry",
+    "new_entry",
+    "safe_entry",
+    "recipe",
+    "space",
+    "boot_archive_checked",
+    "supports_base_prefix",
+    "steps",
+    "warnings"
+  ],
+  "properties": {
+    "schema": { "const": 1 },
+    "mode": { "const": "mutable" },
+    "up_to_date": { "type": "boolean" },
+    "reinstall": { "type": "boolean" },
+    "installed": {
+      "type": "object",
+      "required": ["os", "version", "serial"],
+      "properties": {
+        "os": { "type": "string" },
+        "version": { "type": "string" },
+        "serial": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "target": {
+      "type": "object",
+      "required": ["os", "version", "serial", "download_bytes"],
+      "properties": {
+        "os": { "type": "string" },
+        "version": { "type": "string" },
+        "serial": { "type": "integer", "minimum": 0 },
+        "download_bytes": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "booted_entry": { "type": "string" },
+    "new_entry": { "type": "string" },
+    "safe_entry": { "type": "string" },
+    "recipe": { "type": "string" },
+    "space": {
+      "type": "object",
+      "required": ["root_required_bytes", "root_free_bytes", "cache_free_bytes", "esp_free_bytes"],
+      "properties": {
+        "root_required_bytes": { "type": "integer", "minimum": 0 },
+        "root_free_bytes": { "type": "integer", "minimum": 0 },
+        "cache_free_bytes": { "type": "integer", "minimum": 0 },
+        "esp_free_bytes": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "boot_archive_checked": { "type": "boolean" },
+    "supports_base_prefix": { "type": "boolean" },
+    "steps": { "type": "array", "items": { "type": "string" } },
+    "warnings": { "type": "array", "items": { "type": "string" } }
+  }
+}

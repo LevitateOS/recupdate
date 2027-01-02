@@ -23,6 +23,8 @@ pub enum Computer {
     CutOffBoot,
     /// The base is of the installed release, and packages are still of the one before.
     PartlyInstalled,
+    /// On a mutable install, the system booted an older kernel entry than the installed release's.
+    FallbackKernel,
     /// What runs is from before the installed release.
     RestartDue,
     Settled,
@@ -55,6 +57,8 @@ pub struct Facts {
     pub running: bool,
     pub begun: Begun,
     pub restart_needed: Option<bool>,
+    /// Boot entry name when a mutable install booted an older kernel than the installed release.
+    pub fallback_kernel: Option<String>,
 }
 
 impl Facts {
@@ -67,11 +71,20 @@ impl Facts {
             Ok(Some(intent)) => Begun::Recorded(intent),
             Err(_) => Begun::Unreadable,
         };
+        let running = before || crate::apply::running();
+        let fallback_kernel = if matches!(begun, Begun::No) && !running {
+            crate::release::installed()
+                .ok()
+                .and_then(|inst| crate::boot::fallback_kernel(&inst))
+        } else {
+            None
+        };
         Self {
-            running: before || crate::apply::running(),
+            running,
             restart_needed: matches!(begun, Begun::No)
                 .then(crate::check::restart_needed)
                 .flatten(),
+            fallback_kernel,
             begun,
         }
     }
@@ -101,6 +114,9 @@ pub fn computer(facts: &Facts, installed: &Installed, state: &State) -> Computer
     }
     if !state.unfinished.is_empty() {
         return Computer::PartlyInstalled;
+    }
+    if facts.fallback_kernel.is_some() {
+        return Computer::FallbackKernel;
     }
     if facts.restart_needed == Some(true) {
         return Computer::RestartDue;
@@ -168,6 +184,13 @@ impl Computer {
                     "recupdate apply"
                 }
             )),
+            Self::FallbackKernel => {
+                let entry = facts.fallback_kernel.as_deref().unwrap_or("an older entry");
+                Some(format!(
+                    "the installed release is {} {} (serial {}), but this boot started from '{entry}' instead of its kernel; restart to try the updated kernel, or run `recupdate apply --reinstall` as root to repair it",
+                    installed.os, installed.version, installed.serial
+                ))
+            }
             Self::RestartDue => Some(RESTART.to_owned()),
             Self::Settled => None,
         }
@@ -196,6 +219,10 @@ impl Computer {
                 format!("{name} {version} is partly installed"),
                 format!("The system itself is updated; the desktop programs still have to be. Open {app} to finish the update, or run {command} as root."),
             )),
+            Self::FallbackKernel => Some((
+                "Running the previous kernel".to_owned(),
+                format!("This computer started with an older kernel entry instead of {name} {version}'s kernel. Restart to try the updated kernel, or run {command} --reinstall as root to repair it."),
+            )),
             Self::RestartDue => Some((
                 format!("{name} {version} is installed"),
                 "Restart the computer, so that the updated kernel and services run.".to_owned(),
@@ -207,9 +234,11 @@ impl Computer {
     fn whole(self) -> bool {
         match self {
             Self::RestartDue | Self::Settled => true,
-            Self::Installing | Self::CutOffFiles | Self::CutOffBoot | Self::PartlyInstalled => {
-                false
-            }
+            Self::Installing
+            | Self::CutOffFiles
+            | Self::CutOffBoot
+            | Self::PartlyInstalled
+            | Self::FallbackKernel => false,
         }
     }
 }

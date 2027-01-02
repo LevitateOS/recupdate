@@ -1,6 +1,6 @@
 [package]
 name = "recupdate"
-version = "0.5.0"
+version = "0.6.0"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
@@ -29,5 +29,5 @@ zstd = "0.13"
 target-root = { path = "../recstrap/target-root" }
 recpart = { path = "../recpart" }
 recinit = { path = "../recinit", default-features = false, features = ["inspect"] }
-# The ESP check and the firmware variables (systemd-boot's Loader* variables).
-recboot = { path = "../recboot" }
+# The ESP check, shared entry/loader grammar, hardened boot archive unpacker, and firmware variables.
+recboot = { path = "../recboot", features = ["boot-archive"] }

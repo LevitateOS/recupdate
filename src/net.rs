@@ -91,18 +91,14 @@ impl<E: Into<anyhow::Error>> From<E> for Fail {
     }
 }
 
-/// Download `url` to `part`, resuming with a Range request when `part` exists. The file ends at
-/// exactly `size` bytes. `progress(done)` is called as bytes arrive. Returns the SHA-256 of
-/// the complete file (the resume prefix hashed from disk, the rest while it arrives), so
-/// callers need not read the file back to verify it.
-///
-/// A connection that is cut or stands still is tried again after each of [`PAUSES`]. They are
-/// counted from the first again when another twentieth of the file has arrived, so a server that
-/// sends almost nothing each time does not keep this going.
-pub fn download(
+/// Download bytes `0..size` of `url` to `part`. When `request_exact_range` is true, sends an
+/// explicit `Range: bytes=<have>-<size-1>` header so a prefix download stops early without
+/// fetching the tail of a larger remote file.
+pub fn download_bounded(
     url: &str,
     part: &Path,
     size: u64,
+    request_exact_range: bool,
     progress: &mut dyn FnMut(u64),
 ) -> Result<String> {
     let length = || fs::metadata(part).map(|m| m.len()).unwrap_or(0);
@@ -110,11 +106,20 @@ pub fn download(
     let mut counted_at = length();
     let mut tries = 0;
     loop {
-        let error = match attempt(url, part, size, &mut hashed, progress) {
+        crate::stop::check()?;
+        let error = match attempt(
+            url,
+            part,
+            size,
+            request_exact_range,
+            &mut hashed,
+            progress,
+        ) {
             Ok(sha256) => return Ok(sha256),
             Err(Fail::Final(error)) => return Err(error),
             Err(Fail::Cut(error)) => error,
         };
+        crate::stop::check()?;
         let have = length();
         if have > counted_at.saturating_add(size / 20) {
             counted_at = have;
@@ -131,11 +136,12 @@ pub fn download(
     }
 }
 
-/// One try of [`download`]. `hashed` is how much of `part` the tries before it have hashed.
+/// One try of [`download_bounded`]. `hashed` is how much of `part` the tries before it have hashed.
 fn attempt(
     url: &str,
     part: &Path,
     size: u64,
+    request_exact_range: bool,
     hashed: &mut (u64, Sha256),
     progress: &mut dyn FnMut(u64),
 ) -> std::result::Result<String, Fail> {
@@ -155,13 +161,19 @@ fn attempt(
             Ok(sha256_file(part)?)
         };
     }
-    let range_header = (have > 0).then(|| format!("bytes={have}-"));
+    let range_header = if request_exact_range && size > 0 {
+        Some(format!("bytes={have}-{}", size - 1))
+    } else if have > 0 {
+        Some(format!("bytes={have}-"))
+    } else {
+        None
+    };
     let response = match request(url, range_header.as_deref()) {
         Ok(r) => r,
         Err(CallError::Status(416, _)) if have > 0 => {
             // The partial file does not fit what the server has; start over.
             fs::remove_file(part)?;
-            return attempt(url, part, size, hashed, progress);
+            return attempt(url, part, size, request_exact_range, hashed, progress);
         }
         // Refused: asking again gets the same answer, unless the server only has no time now.
         Err(CallError::Status(code, req_url)) if code < 500 && code != 429 => {
@@ -179,7 +191,7 @@ fn attempt(
         Err(CallError::Refused(err)) => return Err(Fail::Final(err)),
         Err(CallError::Transport(err)) => return Err(Fail::Cut(err)),
     };
-    let resumed = response.status() == 206;
+    let resumed = response.status() == 206 && have > 0;
     let mut file = if resumed {
         fs::OpenOptions::new()
             .append(true)
@@ -198,15 +210,23 @@ fn attempt(
             hashed.0 = std::io::copy(&mut existing, &mut hashed.1)?;
         }
     }
-    let take_limit = size
-        .checked_sub(have)
-        .and_then(|d| d.checked_add(1))
-        .ok_or_else(|| Fail::Final(anyhow!("invalid download size {size}")))?;
+    let take_limit = if request_exact_range {
+        size.checked_sub(have)
+            .ok_or_else(|| Fail::Final(anyhow!("invalid download size {size}")))?
+    } else {
+        size.checked_sub(have)
+            .and_then(|d| d.checked_add(1))
+            .ok_or_else(|| Fail::Final(anyhow!("invalid download size {size}")))?
+    };
     let mut reader = response.into_reader().take(take_limit);
     let mut done = have;
     let mut buf = vec![0u8; 256 * 1024];
     let mut last = Instant::now();
     loop {
+        if let Err(err) = crate::stop::check() {
+            let _ = file.flush();
+            return Err(Fail::Final(err));
+        }
         let n = reader
             .read(&mut buf)
             .with_context(|| format!("reading {url}"))
@@ -225,6 +245,9 @@ fn attempt(
         file.write_all(&buf[..n])?;
         hashed.1.update(&buf[..n]);
         hashed.0 = done;
+        if request_exact_range && done == size {
+            break;
+        }
         if last.elapsed() >= Duration::from_millis(250) {
             progress(done);
             last = Instant::now();

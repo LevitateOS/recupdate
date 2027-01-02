@@ -1,0 +1,103 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "recupdate check --json report",
+  "type": "object",
+  "required": [
+    "schema",
+    "os",
+    "installed",
+    "available",
+    "automatic",
+    "computer_state",
+    "channel_state",
+    "packages_known"
+  ],
+  "properties": {
+    "schema": { "const": 1 },
+    "os": { "type": "string" },
+    "installed": {
+      "type": "object",
+      "required": ["version", "serial"],
+      "properties": {
+        "version": { "type": "string" },
+        "serial": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "available": {
+      "oneOf": [
+        { "type": "null" },
+        {
+          "type": "object",
+          "required": ["version", "serial", "download_bytes", "unfinished"],
+          "properties": {
+            "version": { "type": "string" },
+            "serial": { "type": "integer", "minimum": 0 },
+            "date": { "type": ["string", "null"] },
+            "notes": { "type": ["string", "null"] },
+            "download_bytes": { "type": "integer", "minimum": 0 },
+            "unfinished": { "type": "array", "items": { "type": "string" } }
+          }
+        }
+      ]
+    },
+    "interrupted": {
+      "oneOf": [
+        { "type": "null" },
+        {
+          "type": "object",
+          "required": ["version", "serial"],
+          "properties": {
+            "version": { "type": "string" },
+            "serial": { "type": "integer", "minimum": 0 }
+          }
+        }
+      ]
+    },
+    "restart_needed": { "type": ["boolean", "null"] },
+    "fallback_kernel": { "type": ["string", "null"] },
+    "staged_in_other": {
+      "oneOf": [
+        { "type": "null" },
+        {
+          "type": "object",
+          "required": ["slot", "serial"],
+          "properties": {
+            "slot": { "type": "string", "enum": ["A", "B"] },
+            "serial": { "type": "integer", "minimum": 0 }
+          }
+        }
+      ]
+    },
+    "automatic": { "type": "boolean" },
+    "checked_at": { "type": "string" },
+    "attempted_at": { "type": "string" },
+    "support_end": { "type": ["string", "null"] },
+    "support_state": { "type": ["string", "null"], "enum": ["ok", "ending", "ended", null] },
+    "computer_state": {
+      "type": "string",
+      "enum": [
+        "installing",
+        "cut_off_files",
+        "cut_off_boot",
+        "partly_installed",
+        "fallback_kernel",
+        "restart_due",
+        "settled"
+      ]
+    },
+    "channel_state": {
+      "type": "string",
+      "enum": ["refused", "not_reached", "not_checked", "newer", "nothing_newer"]
+    },
+    "packages_known": { "type": "boolean" },
+    "channel": { "type": ["object", "null"] },
+    "revocations": { "type": "string", "enum": ["checked", "unchecked", "no-root-key"] },
+    "revocation_list": {
+      "type": "object",
+      "properties": {
+        "date": { "type": "string" },
+        "notes": { "type": "array", "items": { "type": "string" } }
+      }
+    }
+  }
+}

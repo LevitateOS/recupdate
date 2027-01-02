@@ -17,71 +17,149 @@ pub fn config_path() -> PathBuf {
     crate::util::env_path("RECUPDATE_CONFIG", DEFAULT_CONFIG_FILE)
 }
 
-/// Whether the automatic check runs: `check = on` or `check = off` in the settings file.
-/// No file, and a file with no `check` line, is on. Any other line is a fault of this
-/// machine and is named with its line number, so a typo cannot silently do nothing.
+/// Parsed `/etc/recupdate.conf`.
+#[derive(Clone, Debug)]
+pub struct Config {
+    pub automatic: bool,
+    pub mirrors: Vec<String>,
+}
+
+/// Read `/etc/recupdate.conf` (`check = on | off` and repeatable `mirror = https://...`).
 ///
-/// `tolerant` makes a file that cannot be read count as on. `check` runs unprivileged and
-/// the switch only gates `notice`; a root-only file must not make every check, and every app
-/// that runs one, fail. `notice` runs as root and reports the fault (`tolerant` false).
-pub fn automatic_check(tolerant: bool) -> Result<bool> {
+/// `tolerant` makes a file that cannot be read count as default (on, no mirrors).
+pub fn read_config(tolerant: bool) -> Result<Config> {
     let path = config_path();
     let text = match fs::read_to_string(&path) {
         Ok(text) => text,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(true),
-        Err(_) if tolerant => return Ok(true),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(Config {
+                automatic: true,
+                mirrors: Vec::new(),
+            });
+        }
+        Err(_) if tolerant => {
+            return Ok(Config {
+                automatic: true,
+                mirrors: Vec::new(),
+            });
+        }
         Err(e) => {
             return Err(e).with_context(|| format!("cannot read {}", path.display()));
         }
     };
+    let allow_http = crate::util::env_source("RECUPDATE_CHANNEL_URL")
+        .and_then(|v| v.into_string().ok())
+        .is_some_and(|u| u.starts_with("http://"));
     let mut automatic = true;
     let mut check_seen = false;
+    let mut mirrors = Vec::new();
     for (number, line) in text.lines().enumerate() {
         let line = line.trim();
         if line.is_empty() || line.starts_with('#') {
             continue;
         }
-        let (key, value) = line.split_once('=').with_context(|| {
-            format!(
-                "{}:{}: \"{line}\" is not a setting; the file takes one line, check = on or \
-check = off",
+        let (key, value) = line.split_once('=').ok_or_else(|| {
+            crate::error::refuse(format!(
+                "{}:{}: \"{line}\" is not a setting; supported settings are check = on|off and mirror = https://...",
                 path.display(),
                 number + 1
-            )
+            ))
         })?;
         let value = value.trim();
         match (key.trim(), value) {
             ("check", "on" | "off") => {
                 if check_seen {
-                    return Err(anyhow::anyhow!(
-                        "{}:{}: a second check line; the file takes one line, check = on or \
-check = off (comments are whole lines, starting with #)",
+                    return Err(crate::error::refuse(format!(
+                        "{}:{}: a second check line; the file takes one check line (comments are whole lines, starting with #)",
                         path.display(),
                         number + 1
-                    ));
+                    )));
                 }
                 check_seen = true;
                 automatic = value == "on";
             }
             ("check", _) => {
-                return Err(anyhow::anyhow!(
-                    "{}:{}: check = {value} is neither on nor off; write check = on, \
-check = off, or remove the line",
+                return Err(crate::error::refuse(format!(
+                    "{}:{}: check = {value} is neither on nor off; write check = on, check = off, or remove the line",
                     path.display(),
                     number + 1
-                ));
+                )));
+            }
+            ("mirror", url) => {
+                let trimmed = url.trim_end_matches('/');
+                if trimmed.is_empty()
+                    || !(trimmed.starts_with("https://")
+                        || (allow_http && trimmed.starts_with("http://")))
+                {
+                    return Err(crate::error::refuse(format!(
+                        "{}:{}: mirror = {url} must be an https:// URL",
+                        path.display(),
+                        number + 1
+                    )));
+                }
+                mirrors.push(trimmed.to_owned());
             }
             (key, _) => {
-                return Err(anyhow::anyhow!(
-                    "{}:{}: \"{key}\" is not a setting this recupdate knows; the file takes \
-one line, check = on or check = off",
+                return Err(crate::error::refuse(format!(
+                    "{}:{}: \"{key}\" is not a setting this recupdate knows; supported settings are check and mirror",
                     path.display(),
                     number + 1
-                ));
+                )));
             }
         }
     }
-    Ok(automatic)
+    Ok(Config { automatic, mirrors })
+}
+
+/// Whether the automatic check runs: `check = on` or `check = off` in the settings file.
+pub fn automatic_check(tolerant: bool) -> Result<bool> {
+    Ok(read_config(tolerant)?.automatic)
+}
+
+/// Configured mirror URLs (empty if none or unreadable).
+pub fn mirrors() -> Vec<String> {
+    read_config(true).map(|c| c.mirrors).unwrap_or_default()
+}
+
+/// Derive candidate URLs for `primary`, adding configured mirrors afterwards.
+///
+/// Mirror layout:
+/// - `.../channels/<rest>` -> `<mirror>/channels/<rest>`
+/// - `.../releases/download/<tag>/<file>` -> `<mirror>/releases/<tag>/<file>`
+pub fn candidate_urls(primary: &str, mirrors: &[String]) -> Vec<String> {
+    let mut urls = vec![primary.to_owned()];
+    for mirror in mirrors {
+        let base = mirror.trim_end_matches('/');
+        let derived = if let Some((_, rest)) = primary.split_once("/channels/") {
+            Some(format!("{base}/channels/{rest}"))
+        } else if let Some((_, rest)) = primary.split_once("/releases/download/") {
+            Some(format!("{base}/releases/{rest}"))
+        } else {
+            None
+        };
+        if let Some(u) = derived {
+            if !urls.contains(&u) {
+                urls.push(u);
+            }
+        }
+    }
+    urls
+}
+
+#[derive(Deserialize, Clone)]
+pub struct BasePrefix {
+    pub size: u64,
+    pub sha256: String,
+}
+
+#[derive(Deserialize, Clone)]
+pub struct BaseTail {
+    pub path: String,
+    pub size: u64,
+    pub sha256: String,
+    pub mode: u32,
+    pub uid: u32,
+    pub gid: u32,
 }
 
 #[derive(Deserialize, Clone)]
@@ -89,6 +167,12 @@ pub struct Archive {
     pub url: String,
     pub sha256: String,
     pub size: u64,
+    /// Optional first zstd frame of a split `base.tar.zst` (docs/smaller-os-update.md).
+    #[serde(default)]
+    pub prefix: Option<BasePrefix>,
+    /// Optional compiler-image tail file covered by frame 2 of a split `base.tar.zst`.
+    #[serde(default)]
+    pub tail: Option<BaseTail>,
 }
 
 /// One category part of the release (`parts-<category>.tar.zst`): the package-cache files the
@@ -108,6 +192,8 @@ impl Part {
             url: self.url.clone(),
             sha256: self.sha256.clone(),
             size: self.size,
+            prefix: None,
+            tail: None,
         }
     }
 }
@@ -223,20 +309,56 @@ pub fn channel_url(os_id: &str) -> String {
     })
 }
 
-/// Download the channel file and its `.sig`, verify the signature over the exact bytes, then
-/// parse and check schema, OS and serial; then judge how fresh it is (a warning only). The
-/// online list of withdrawn keys is checked as `need` says.
+/// Result of loading the channel (possibly conditional on `ETag`).
+pub enum ChannelOutcome {
+    NotModified,
+    Verified(Box<Verified>),
+}
+
+/// Download the channel file and its `.sig` (trying configured mirrors), verify the signature
+/// over the exact bytes, then parse and check schema, OS and serial; then judge how fresh it
+/// is (a warning only).
 pub fn load_channel(need: crate::trust::Need) -> Result<Verified> {
+    match load_channel_conditional(need, None)? {
+        ChannelOutcome::Verified(v) => Ok(*v),
+        ChannelOutcome::NotModified => unreachable!("no etag was sent"),
+    }
+}
+
+/// Like [`load_channel`], optionally sending `If-None-Match` (`(url, etag)`).
+/// Returns `(outcome, optional (url, new_etag))`.
+pub fn load_channel_conditional(
+    need: crate::trust::Need,
+    etag: Option<(&str, &str)>,
+) -> Result<ChannelOutcome> {
+    Ok(load_channel_with_etag(need, etag)?.0)
+}
+
+pub fn load_channel_with_etag(
+    need: crate::trust::Need,
+    etag: Option<(&str, &str)>,
+) -> Result<(ChannelOutcome, Option<(String, String)>)> {
     let os = os_release()?;
     let installed = installed()?;
     let trust = crate::trust::load(need)?;
     let url = channel_url(&os.id);
-    let signed = recipe_signed::channel::fetch(&trust, &url)?;
-    let manifest = parse(&os, &signed.bytes, &url).context(ChannelRejected)?;
+    let urls = candidate_urls(&url, &mirrors());
+    let (signed, used_url, got_etag) =
+        match recipe_signed::channel::fetch_conditional(&trust, &urls, CHANNEL_FILE_LIMIT, etag)? {
+            recipe_signed::channel::ConditionalSigned::NotModified { .. } => {
+                return Ok((ChannelOutcome::NotModified, None));
+            }
+            recipe_signed::channel::ConditionalSigned::Signed {
+                signed,
+                url: used_url,
+                etag,
+            } => (signed, used_url, etag),
+        };
+    let manifest = parse(&os, &signed.bytes, &used_url).context(ChannelRejected)?;
     if let Some(name) = manifest.channel.as_ref().and_then(|c| c.name.as_deref()) {
         if name != "stable" {
             return Err(
-                anyhow::anyhow!("{url} is the channel {name:?}, not stable; refusing it")
+                anyhow::anyhow!("{used_url} is the channel {name:?}, not stable; refusing it")
                     .context(ChannelRejected),
             );
         }
@@ -251,12 +373,16 @@ pub fn load_channel(need: crate::trust::Need) -> Result<Verified> {
     }
     let freshness =
         crate::trust::freshness(&os.id, manifest.channel.as_ref(), &signed.signer, &trust);
-    Ok(Verified::new(
-        manifest,
-        signed,
-        &trust,
-        url.starts_with("http://"),
-        Some(freshness),
+    let saved_etag = got_etag.map(|e| (used_url.clone(), e));
+    Ok((
+        ChannelOutcome::Verified(Box::new(Verified::new(
+            manifest,
+            signed,
+            &trust,
+            used_url.starts_with("http://"),
+            Some(freshness),
+        ))),
+        saved_etag,
     ))
 }
 
@@ -267,6 +393,9 @@ pub struct State {
     pub unfinished: Vec<String>,
     /// Nothing of the release is left to install.
     pub complete: bool,
+    /// True when the installed Recipe supports two-frame prefix `base.tar.zst` apply.
+    #[serde(default)]
+    pub supports_base_prefix: bool,
     schema_version: u32,
     serial: Option<u64>,
 }
@@ -298,6 +427,7 @@ pub fn state(installed: &Installed) -> State {
         State {
             unfinished: Vec::new(),
             complete: true,
+            supports_base_prefix: false,
             schema_version: 1,
             serial: None,
         }

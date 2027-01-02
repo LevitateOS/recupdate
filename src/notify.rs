@@ -240,6 +240,14 @@ fn releases() -> Result<()> {
         Computer::CutOffFiles => ("last-cut-off", format!("{begun} files")),
         Computer::CutOffBoot => ("last-cut-off", format!("{begun} boot")),
         Computer::PartlyInstalled => ("last-notified", format!("{} unfinished", installed.serial)),
+        Computer::FallbackKernel => (
+            "last-fallback",
+            format!(
+                "{} {}",
+                installed.serial,
+                facts.fallback_kernel.as_deref().unwrap_or("")
+            ),
+        ),
         Computer::RestartDue => ("last-restart", installed.serial.to_string()),
     };
     // Installing the newer release finishes a partly installed one too.
@@ -253,6 +261,13 @@ fn releases() -> Result<()> {
         }
     }
     if let Some(serial) = newer {
+        // Suppress duplicate "available" notice when A/B already staged this serial (or newer).
+        let staged_serial = crate::check::staged_in_other()
+            .and_then(|v| v["serial"].as_u64())
+            .or_else(|| report["staged_in_other"]["serial"].as_u64());
+        if staged_serial.is_some_and(|s| s >= serial) {
+            return Ok(());
+        }
         let version = report["available"]["version"].as_str().unwrap_or("");
         notify_once(
             &memory_file(),

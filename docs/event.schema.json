@@ -1,0 +1,66 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "recupdate JSON-lines event",
+  "oneOf": [
+    {
+      "type": "object",
+      "required": ["event", "n", "of", "text"],
+      "properties": {
+        "event": { "const": "step" },
+        "n": { "type": "integer", "minimum": 1 },
+        "of": { "type": "integer", "minimum": 1 },
+        "text": { "type": "string" }
+      }
+    },
+    {
+      "type": "object",
+      "required": ["event", "text"],
+      "properties": {
+        "event": { "const": "note" },
+        "text": { "type": "string" }
+      }
+    },
+    {
+      "type": "object",
+      "required": ["event", "done", "total"],
+      "properties": {
+        "event": { "const": "progress" },
+        "done": { "type": "integer", "minimum": 0 },
+        "total": { "type": "integer", "minimum": 0 },
+        "phase": { "type": "string", "enum": ["download", "unpack", "apply"] },
+        "source": { "type": "string" }
+      }
+    },
+    {
+      "type": "object",
+      "required": ["event", "restart_needed", "version", "serial"],
+      "properties": {
+        "event": { "const": "done" },
+        "restart_needed": { "type": "boolean" },
+        "version": { "type": "string" },
+        "serial": { "type": "integer", "minimum": 0 },
+        "folder": { "type": "string" }
+      }
+    },
+    {
+      "type": "object",
+      "required": ["event", "error", "class", "code"],
+      "properties": {
+        "event": { "const": "failed" },
+        "error": { "type": "string" },
+        "class": {
+          "type": ["string", "null"],
+          "enum": [
+            "permission",
+            "backend_unavailable",
+            "state_or_detection",
+            "partial_update",
+            "stopped",
+            null
+          ]
+        },
+        "code": { "type": "integer", "minimum": 1, "maximum": 255 }
+      }
+    }
+  ]
+}

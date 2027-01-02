@@ -76,8 +76,33 @@ fn support_state(os: &OsRelease) -> Option<&'static str> {
 /// today's date), so they stay true without the network or the daily check. An
 /// os-release without a valid `SUPPORT_END` leaves them null, never the old values.
 fn set_support(report: &mut Value, os: &OsRelease) {
-    report["support_end"] = json!(support_days_left(os).and_then(|_| os.support_end.clone()));
-    report["support_state"] = json!(support_state(os));
+    let (end, state) = support_summary(os);
+    report["support_end"] = json!(end);
+    report["support_state"] = json!(state);
+}
+
+/// Local support `(support_end, support_state)` derived from `os-release`.
+pub fn support_summary(os: &OsRelease) -> (Option<String>, Option<&'static str>) {
+    (
+        support_days_left(os).and_then(|_| os.support_end.clone()),
+        support_state(os),
+    )
+}
+
+/// Read `/var/lib/recab/other.json` (read-only, no lock) on A/B installs to report
+/// a release already staged in the other root. Returns `None` on mutable installs
+/// or when absent/unreadable/mid-overwrite.
+pub fn staged_in_other() -> Option<Value> {
+    crate::boot::ab_fact().ok()?.as_ref()?;
+    let dir = crate::util::env_path("RECAB_STATE_DIR", "/var/lib/recab");
+    let text = std::fs::read_to_string(dir.join("other.json")).ok()?;
+    let record: Value = serde_json::from_str(&text).ok()?;
+    if record["holds"].as_str() != Some("update") || !record["overwriting"].is_null() {
+        return None;
+    }
+    let serial = record["serial"].as_u64()?;
+    let slot = record["slot"].as_str()?;
+    Some(json!({ "slot": slot, "serial": serial }))
 }
 
 /// Whether what runs is from before the installed release: on a system without A/B, the
@@ -289,6 +314,8 @@ impl Here {
             states::Begun::Unreadable => json!({ "version": "", "serial": 0 }),
         };
         report["restart_needed"] = json!(facts.restart_needed);
+        report["fallback_kernel"] = json!(facts.fallback_kernel);
+        report["staged_in_other"] = staged_in_other().unwrap_or(Value::Null);
         report["packages_known"] = json!(self.state.answered());
         (facts, computer, channel)
     }
@@ -445,7 +472,38 @@ pub fn check(json: bool, offline: bool) -> Result<()> {
     if let Some(line) = channel.line(&report, &here.installed, computer) {
         println!("{line}");
     }
+    if let (Some(avail_serial), Some(staged_serial), Some(slot)) = (
+        states::newer(&report, &here.installed),
+        report["staged_in_other"]["serial"].as_u64(),
+        report["staged_in_other"]["slot"].as_str(),
+    ) {
+        if staged_serial >= avail_serial {
+            let ver = report["available"]["version"].as_str().unwrap_or("");
+            println!(
+                "Release {ver} (serial {avail_serial}) is already installed in root {slot}; restart to use it."
+            );
+        }
+    }
     Ok(())
+}
+
+fn etag_path() -> PathBuf {
+    state_dir().join("channel-etag.json")
+}
+
+fn read_etag() -> Option<(String, String)> {
+    let text = std::fs::read_to_string(etag_path()).ok()?;
+    let value: Value = serde_json::from_str(&text).ok()?;
+    Some((
+        value["url"].as_str()?.to_owned(),
+        value["etag"].as_str()?.to_owned(),
+    ))
+}
+
+fn write_etag(url: &str, etag: &str) {
+    let mut text = json!({ "url": url, "etag": etag }).to_string();
+    text.push('\n');
+    let _ = crate::util::write_atomic(&etag_path(), text.as_bytes(), 0o644);
 }
 
 fn write_report(report: &Value) -> Result<()> {
@@ -559,21 +617,46 @@ fn look(retry: bool) -> Result<bool> {
             return Err(error);
         }
     };
-    let ask = || release::load_next(crate::trust::Need::BestEffort, &here.installed, &here.state);
-    let mut channel = ask();
-    // The background job can wait until a release published just now is served whole, before it
-    // reports the channel as refused.
-    if retry && channel.as_ref().is_err_and(release::is_mismatch) {
-        std::thread::sleep(std::time::Duration::from_secs(6 * 60));
-        channel = ask();
-    }
-    let unreached = match channel {
+    let saved_etag = if read_kept().is_some() {
+        read_etag()
+    } else {
+        None
+    };
+    let etag_ref = saved_etag
+        .as_ref()
+        .map(|(url, etag)| (url.as_str(), etag.as_str()));
+    let fetched = if here.state.unfinished.is_empty() {
+        match release::load_channel_with_etag(crate::trust::Need::BestEffort, etag_ref) {
+            Ok((release::ChannelOutcome::NotModified, _)) => {
+                let mut report = here.known();
+                report["checked_at"] = json!(crate::util::now_rfc3339());
+                report.as_object_mut().map(|m| m.remove("attempted_at"));
+                here.log_and_keep(report)?;
+                return Ok(false);
+            }
+            Ok((release::ChannelOutcome::Verified(channel), new_etag)) => {
+                if let Some((url, etag)) = new_etag {
+                    write_etag(&url, &etag);
+                }
+                Ok(*channel)
+            }
+            Err(err) => Err(err),
+        }
+    } else {
+        release::load_next(crate::trust::Need::BestEffort, &here.installed, &here.state)
+    };
+    let unreached = match fetched {
         Ok(channel) => {
             here.log_and_keep(here.answered(&channel))?;
             // Only the release downloaded before comes without a freshness.
             channel.freshness.is_none()
         }
         Err(error) if error.downcast_ref::<KeyFileFault>().is_some() => return Err(error),
+        Err(error) if retry && release::is_mismatch(&error) => {
+            // Do not block this process for 6 minutes; exit 75 so systemd/OpenRC retries soon.
+            eprintln!("recupdate: channel signature mismatch (may be mid-publish): {error:#}; retrying later");
+            true
+        }
         Err(error) if release::is_rejected(&error) => {
             eprintln!("recupdate: the update channel was refused: {error:#}");
             here.log_and_keep(here.failed(&error))?;

@@ -6,7 +6,8 @@ use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
-use crate::release::{Archive, Verified};
+use crate::error;
+use crate::release::{Archive, BasePrefix, BaseTail, Verified};
 
 pub const DEFAULT_CACHE_DIR: &str = "/var/cache/recupdate";
 
@@ -20,24 +21,24 @@ pub struct Report<'a> {
     pub progress: &'a dyn Fn(u64, u64),
 }
 
-pub fn run(json: bool, reinstall: bool) -> Result<()> {
-    match fetch(json, reinstall) {
+pub fn run(json: bool, reinstall: bool, expected_serial: Option<u64>, full: bool) -> Result<()> {
+    match fetch(json, reinstall, expected_serial, full) {
         Ok(()) => Ok(()),
-        Err(error) => {
+        Err(err) => {
+            let err = crate::stop::or_stopped(err);
             if json {
-                let line = format!("{error:#}")
-                    .lines()
-                    .next()
-                    .unwrap_or("failed")
-                    .to_owned();
-                println!("{}", json!({"event":"failed","error":line}));
+                println!("{}", error::failed_json(&err));
             }
-            Err(error)
+            Err(err)
         }
     }
 }
 
-fn fetch(json: bool, reinstall: bool) -> Result<()> {
+fn fetch(json: bool, reinstall: bool, expected_serial: Option<u64>, full: bool) -> Result<()> {
+    // SAFETY: geteuid has no preconditions.
+    if unsafe { libc::geteuid() } != 0 {
+        return Err(error::permission("recupdate fetch must run as root"));
+    }
     let step = |n: u32, text: &str| {
         if json {
             println!("{}", json!({"event":"step","n":n,"of":4,"text":text}));
@@ -47,22 +48,30 @@ fn fetch(json: bool, reinstall: bool) -> Result<()> {
     };
     let progress = |done: u64, total: u64| {
         if json {
-            println!("{}", json!({"event":"progress","done":done,"total":total}));
+            println!(
+                "{}",
+                json!({"event":"progress","done":done,"total":total,"phase":"download","source":"recupdate"})
+            );
         }
     };
     step(1, "Checking the release channel");
+    crate::stop::check()?;
     let installed = crate::release::installed()?;
     let state = crate::release::state(&installed);
     let channel = crate::release::load_next(crate::trust::Need::Required, &installed, &state)?;
-    // A fetch names a release to install: it must be newer than the installed one, unless
-    // that one is only partly installed or the reinstall flag says it is wanted again. The
-    // channel itself accepts the installed serial (so `check` can report "up to date");
-    // fetch does not.
+    let m = &channel.manifest;
+    if let Some(wanted) = expected_serial {
+        if m.serial != wanted {
+            return Err(error::refuse(format!(
+                "the channel holds serial {}, but --serial {wanted} was requested; refusing to fetch a different release",
+                m.serial
+            )));
+        }
+    }
+    if !(m.serial > installed.serial
+        || (m.serial == installed.serial && (reinstall || !state.unfinished.is_empty())))
     {
-        let m = &channel.manifest;
-        anyhow::ensure!(
-            m.serial > installed.serial
-                || (m.serial == installed.serial && (reinstall || !state.unfinished.is_empty())),
+        return Err(error::refuse(format!(
             "the channel holds {} {} (serial {}), which is not newer than the installed release {} (serial {}); nothing to fetch{}",
             m.os,
             m.version,
@@ -70,12 +79,11 @@ fn fetch(json: bool, reinstall: bool) -> Result<()> {
             installed.os,
             installed.serial,
             if reinstall { "" } else { " (pass --reinstall to fetch the installed release again)" },
-        );
+        )));
     }
     if let Some(stale) = channel.freshness.as_ref().and_then(|f| f.stale.as_ref()) {
-        // A plain line: recab passes it on in both of its modes.
         if json {
-            println!("{}", stale.message);
+            println!("{}", json!({"event":"note","text":stale.message}));
         } else {
             eprintln!("{}", stale.message);
         }
@@ -84,12 +92,17 @@ fn fetch(json: bool, reinstall: bool) -> Result<()> {
         step: &|n, text| step(n + 1, text),
         progress: &progress,
     };
-    let dir = into_cache(&channel, &report)?;
-    let m = &channel.manifest;
+    let dir = into_cache_opts(&channel, &report, state.supports_base_prefix, full)?;
     if json {
         println!(
             "{}",
-            json!({"event":"done","restart_needed":false,"version":m.version,"serial":m.serial})
+            json!({
+                "event":"done",
+                "restart_needed":false,
+                "version":m.version,
+                "serial":m.serial,
+                "folder":dir.display().to_string()
+            })
         );
     } else {
         eprintln!(
@@ -104,9 +117,13 @@ fn fetch(json: bool, reinstall: bool) -> Result<()> {
 }
 
 /// Download and verify the verified channel's release into `<cache>/<serial>/`; return that
-/// folder. `report.step` is called with 1, 2, 3 for the three archives. Other serial folders
-/// are removed afterwards, except the one an interrupted `apply` still needs.
-pub fn into_cache(channel: &Verified, report: &Report) -> Result<PathBuf> {
+/// folder. `report.step` is called with 1, 2, 3 for the three archives.
+pub fn into_cache_opts(
+    channel: &Verified,
+    report: &Report,
+    supports_base_prefix: bool,
+    force_full: bool,
+) -> Result<PathBuf> {
     let m = &channel.manifest;
     let cache = cache_dir();
     let dir = cache.join(m.serial.to_string());
@@ -129,9 +146,17 @@ pub fn into_cache(channel: &Verified, report: &Report) -> Result<PathBuf> {
         .then_some(held);
         remove_releases(&cache, &[Some(&dir), keep.as_ref(), held.as_ref()])?;
     }
-    require_room(&cache, &dir, m)?;
+    let use_prefix = !force_full
+        && supports_base_prefix
+        && can_skip_tail(&m.base.prefix, &m.base.tail);
+    let base_target_size = if use_prefix {
+        m.base.prefix.as_ref().map(|p| p.size).unwrap_or(m.base.size)
+    } else {
+        m.base.size
+    };
+    require_room(&cache, &dir, m, base_target_size)?;
 
-    archives(&dir, channel, report)?;
+    archives_opts(&dir, channel, report, use_prefix, force_full)?;
 
     // The verified manifest and its signature go last: their presence marks a complete fetch.
     crate::util::write_atomic(&dir.join("release.json"), &channel.bytes, 0o644)?;
@@ -141,12 +166,47 @@ pub fn into_cache(channel: &Verified, report: &Report) -> Result<PathBuf> {
     Ok(dir)
 }
 
+fn sha_ok(hex: &str) -> bool {
+    hex.len() == 64 && hex.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// True when `base.prefix` and `base.tail` are valid and the running root already holds the
+/// exact compiler-image tail file.
+fn can_skip_tail(prefix: &Option<BasePrefix>, tail: &Option<BaseTail>) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let (Some(prefix), Some(tail)) = (prefix, tail) else {
+        return false;
+    };
+    if prefix.size == 0 || !sha_ok(&prefix.sha256) || !sha_ok(&tail.sha256) {
+        return false;
+    }
+    let rel = tail.path.trim_start_matches('/');
+    if rel.is_empty() || rel.contains("..") {
+        return false;
+    }
+    let path = Path::new("/").join(rel);
+    let Ok(meta) = fs::symlink_metadata(&path) else {
+        return false;
+    };
+    if !meta.is_file()
+        || meta.len() != tail.size
+        || (meta.mode() & 0o7777) != tail.mode
+        || meta.uid() != tail.uid
+        || meta.gid() != tail.gid
+    {
+        return false;
+    }
+    crate::net::sha256_file(&path)
+        .map(|got| got.eq_ignore_ascii_case(&tail.sha256))
+        .unwrap_or(false)
+}
+
 /// recab's lock (`Target::lock` in tools/recab): its holder writes `<pid> <time> <command>` into it.
 const RECAB_LOCK: &str = "/run/lock/recab.lock";
 
 /// Whether another program than the one that started this holds recab's lock: a `recab update`
 /// there may be installing an older release folder. The one that started it needs the new release.
-fn recab_busy_elsewhere() -> bool {
+pub fn recab_busy_elsewhere() -> bool {
     use std::io::Read;
     use std::os::fd::AsRawFd;
     let Ok(mut file) = fs::File::open(RECAB_LOCK) else {
@@ -180,7 +240,12 @@ fn remove_releases(cache: &Path, keep: &[Option<&PathBuf>]) -> Result<()> {
 
 /// Stop before the download when what is still missing of it does not fit, so that it does not
 /// fill the disk and stay there.
-fn require_room(cache: &Path, dir: &Path, m: &crate::release::Manifest) -> Result<()> {
+fn require_room(
+    cache: &Path,
+    dir: &Path,
+    m: &crate::release::Manifest,
+    base_size: u64,
+) -> Result<()> {
     let missing = |dir: &Path, name: &str, size: u64| {
         let length = |file: String| fs::metadata(dir.join(file)).map(|f| f.len()).ok();
         if length(name.to_owned()) == Some(size) {
@@ -189,18 +254,18 @@ fn require_room(cache: &Path, dir: &Path, m: &crate::release::Manifest) -> Resul
             size.saturating_sub(length(format!("{name}.part")).unwrap_or(0))
         }
     };
-    let need = missing(dir, "base.tar.zst", m.base.size)
+    let need = missing(dir, "base.tar.zst", base_size)
         .saturating_add(missing(dir, "boot.tar.zst", m.boot.size))
         .saturating_add(missing(dir, "recipes.tar.zst", m.recipes.size));
     let free = recboot::esp::free_bytes(cache)?;
-    ensure!(
-        need <= free,
-        "the download needs {} MiB more, but {} has {} MiB free; free space there and run this \
-again",
-        need.div_ceil(1024 * 1024),
-        cache.display(),
-        free / (1024 * 1024)
-    );
+    if need > free {
+        return Err(error::refuse(format!(
+            "the download needs {} MiB more, but {} has {} MiB free; free space there and run this again",
+            need.div_ceil(1024 * 1024),
+            cache.display(),
+            free / (1024 * 1024)
+        )));
+    }
     Ok(())
 }
 
@@ -229,12 +294,57 @@ pub fn lock_cache() -> Result<fs::File> {
 
 /// The release's three archives in `dir`: one that is there with the manifest's SHA-256
 /// stays, any other is downloaded.
-pub fn archives(dir: &Path, release: &Verified, report: &Report) -> Result<()> {
+pub fn archives_opts(
+    dir: &Path,
+    release: &Verified,
+    report: &Report,
+    use_prefix: bool,
+    force_full: bool,
+) -> Result<()> {
     let m = &release.manifest;
+    crate::stop::check()?;
     (report.step)(1, "Downloading the base");
-    get_archive(dir, "base.tar.zst", &m.base, release.plain_http, report)?;
+    if use_prefix {
+        let prefix = m.base.prefix.as_ref().expect("use_prefix implies prefix");
+        let prefix_archive = Archive {
+            url: m.base.url.clone(),
+            sha256: prefix.sha256.clone(),
+            size: prefix.size,
+            prefix: None,
+            tail: None,
+        };
+        get_archive_range(
+            dir,
+            "base.tar.zst",
+            &prefix_archive,
+            release.plain_http,
+            true,
+            report,
+        )?;
+    } else {
+        // When upgrading a verified prefix download to the full base archive, promote it to
+        // `.part` so Range resumes right after the prefix without re-downloading Frame 1.
+        if force_full {
+            if let Some(prefix) = &m.base.prefix {
+                let file = dir.join("base.tar.zst");
+                let part = dir.join("base.tar.zst.part");
+                if fs::metadata(&file)
+                    .map(|meta| meta.len() == prefix.size)
+                    .unwrap_or(false)
+                    && crate::net::sha256_file(&file)
+                        .map(|h| h.eq_ignore_ascii_case(&prefix.sha256))
+                        .unwrap_or(false)
+                {
+                    let _ = fs::rename(&file, &part);
+                }
+            }
+        }
+        get_archive(dir, "base.tar.zst", &m.base, release.plain_http, report)?;
+    }
+    crate::stop::check()?;
     (report.step)(2, "Downloading the boot files");
     get_archive(dir, "boot.tar.zst", &m.boot, release.plain_http, report)?;
+    crate::stop::check()?;
     (report.step)(3, "Downloading the recipes");
     get_archive(
         dir,
@@ -253,8 +363,19 @@ pub fn get_archive(
     plain_http: bool,
     report: &Report,
 ) -> Result<()> {
+    get_archive_range(dir, name, archive, plain_http, false, report)
+}
+
+pub fn get_archive_range(
+    dir: &Path,
+    name: &str,
+    archive: &Archive,
+    plain_http: bool,
+    exact_range: bool,
+    report: &Report,
+) -> Result<()> {
     ensure!(
-        archive.sha256.len() == 64 && archive.sha256.bytes().all(|b| b.is_ascii_hexdigit()),
+        sha_ok(&archive.sha256),
         "the manifest's sha256 for {name} is not a SHA-256"
     );
     let want = archive.sha256.to_ascii_lowercase();
@@ -267,16 +388,21 @@ pub fn get_archive(
         (report.progress)(archive.size, archive.size);
         return Ok(());
     }
-    ensure!(
-        archive.url.starts_with("https://") || (plain_http && archive.url.starts_with("http://")),
-        "the manifest's address for {name} is not allowed: {} (https is required; http is accepted only when the channel itself is an http:// address)",
-        archive.url
-    );
+    let mirrors = crate::release::mirrors();
+    let urls = crate::release::candidate_urls(&archive.url, &mirrors);
+    for url in &urls {
+        ensure!(
+            url.starts_with("https://") || (plain_http && url.starts_with("http://")),
+            "the manifest's address for {name} is not allowed: {url} (https is required; http is accepted only when the channel itself is an http:// address)"
+        );
+    }
     let part = dir.join(format!("{name}.part"));
     loop {
         let resumed = part.exists();
-        let got = crate::net::download(&archive.url, &part, archive.size, &mut |done| {
-            (report.progress)(done, archive.size)
+        let got = recipe_signed::net::try_mirrors(&urls, |url| {
+            crate::net::download_bounded(url, &part, archive.size, exact_range, &mut |done| {
+                (report.progress)(done, archive.size)
+            })
         })?;
         if got == want {
             break;

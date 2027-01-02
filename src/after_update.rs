@@ -208,13 +208,29 @@ fn check() -> Result<()> {
 }
 
 /// Remove the archives the installed release was downloaded as: it is installed as a whole, so
-/// nothing reads them again. An update still recorded keeps them.
+/// nothing reads them again. An update still recorded keeps them. Acquires the cache lock and
+/// leaves the cache untouched if recab holds its lock.
 fn remove_downloads(serial: u64) {
     if !matches!(crate::apply::read_intent(), Ok(None)) {
         return;
     }
+    let Ok(_lock) = crate::fetch::lock_cache() else {
+        return;
+    };
+    if crate::fetch::recab_busy_elsewhere() {
+        return;
+    }
     let dir = crate::fetch::cache_dir().join(serial.to_string());
-    for name in ["base.tar.zst", "boot.tar.zst", "recipes.tar.zst"] {
+    if !dir.is_dir() {
+        return;
+    }
+    for name in [
+        "base.tar.zst",
+        "boot.tar.zst",
+        "recipes.tar.zst",
+        "release.json",
+        "release.json.sig",
+    ] {
         let path = dir.join(name);
         match fs::remove_file(&path) {
             Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
@@ -226,6 +242,74 @@ fn remove_downloads(serial: u64) {
             _ => {}
         }
     }
+    // Remove the folder itself once emptied (ignore if partial or extra files remain).
+    let _ = fs::remove_dir(&dir);
+}
+
+/// `recupdate report [--json]`: print the after-update library report, fallback-kernel state,
+/// and release support status.
+pub fn report(json: bool) -> Result<()> {
+    let installed = crate::release::installed().ok();
+    let os = crate::release::os_release().ok();
+    let fallback_kernel = installed.as_ref().and_then(crate::boot::fallback_kernel);
+    let after = read_report();
+    let (support_end, support_state) = match os.as_ref() {
+        Some(os) => {
+            let local = crate::check::support_summary(os);
+            (local.0, local.1)
+        }
+        None => (None, None),
+    };
+    if json {
+        let out = serde_json::json!({
+            "schema": 1,
+            "installed": installed.as_ref().map(|i| serde_json::json!({
+                "os": i.os,
+                "version": i.version,
+                "serial": i.serial,
+            })),
+            "fallback_kernel": fallback_kernel,
+            "support_end": support_end,
+            "support_state": support_state,
+            "after_update": after,
+        });
+        println!("{}", serde_json::to_string(&out)?);
+        return Ok(());
+    }
+    if let Some(inst) = &installed {
+        println!("Installed: {} {} (serial {})", inst.os, inst.version, inst.serial);
+    }
+    if let Some(entry) = &fallback_kernel {
+        println!(
+            "Fallback kernel: booted from '{entry}' instead of the installed release's kernel."
+        );
+    }
+    if let (Some(state), Some(end)) = (support_state, support_end.as_deref()) {
+        if let Some(line) = crate::check::support_line(Some(state), end) {
+            println!("{line}");
+        } else {
+            println!("Support: {state} (until {end})");
+        }
+    }
+    match after {
+        None => println!("After-update library check: no report recorded yet."),
+        Some(report) => {
+            println!(
+                "After-update library check (serial {}, version {}, {}):",
+                report.serial, report.version, report.checked_at
+            );
+            if let Some(err) = &report.error {
+                println!("  error: {err}");
+            } else if report.entries.is_empty() {
+                println!("  no missing libraries found.");
+            } else {
+                for entry in &report.entries {
+                    println!("  - {}", entry.message());
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Runs Recipe's library check on the booted root and groups its findings by package.

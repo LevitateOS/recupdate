@@ -1,0 +1,55 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "recupdate report --json",
+  "type": "object",
+  "required": ["schema", "installed", "fallback_kernel", "support_end", "support_state", "after_update"],
+  "properties": {
+    "schema": { "const": 1 },
+    "installed": {
+      "oneOf": [
+        { "type": "null" },
+        {
+          "type": "object",
+          "required": ["os", "version", "serial"],
+          "properties": {
+            "os": { "type": "string" },
+            "version": { "type": "string" },
+            "serial": { "type": "integer", "minimum": 0 }
+          }
+        }
+      ]
+    },
+    "fallback_kernel": { "type": ["string", "null"] },
+    "support_end": { "type": ["string", "null"] },
+    "support_state": { "type": ["string", "null"], "enum": ["ok", "ending", "ended", null] },
+    "after_update": {
+      "oneOf": [
+        { "type": "null" },
+        {
+          "type": "object",
+          "required": ["schema", "serial", "version", "checked_at", "entries", "error"],
+          "properties": {
+            "schema": { "const": 1 },
+            "serial": { "type": "integer", "minimum": 0 },
+            "version": { "type": "string" },
+            "checked_at": { "type": "string" },
+            "entries": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "required": ["package", "libraries", "files", "way_forward"],
+                "properties": {
+                  "package": { "type": "string" },
+                  "libraries": { "type": "array", "items": { "type": "string" } },
+                  "files": { "type": "array", "items": { "type": "string" } },
+                  "way_forward": { "type": "string" }
+                }
+              }
+            },
+            "error": { "type": ["string", "null"] }
+          }
+        }
+      ]
+    }
+  }
+}

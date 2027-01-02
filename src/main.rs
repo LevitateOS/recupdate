@@ -21,13 +21,17 @@ macro_rules! eprintln {
 mod after_update;
 mod apply;
 mod boot;
+mod cache;
 mod check;
+mod error;
 mod fetch;
+mod inhibit;
 mod net;
 mod notify;
 mod parts;
 mod release;
 mod states;
+mod stop;
 mod util;
 
 use clap::{Parser, Subcommand};
@@ -50,6 +54,11 @@ struct Cli {
     /// RECUPDATE_TRUST_REVOKED_KEY=NAME).
     #[arg(long, global = true, value_name = "NAME")]
     trust_revoked_key: Option<String>,
+    /// Stop cleanly at the next safe point when stdin closes or SIGINT/SIGTERM arrives
+    /// (for front ends invoking recupdate through pkexec; valid on fetch, apply and
+    /// fetch-parts with --json).
+    #[arg(long, global = true)]
+    stop_on_stdin_close: bool,
 }
 
 #[derive(Subcommand)]
@@ -71,6 +80,14 @@ enum Cmd {
         /// installed one while it is only partly installed).
         #[arg(long)]
         reinstall: bool,
+        /// Require the fetched release to have this exact serial (used by `recab update`
+        /// to avoid races between check and fetch).
+        #[arg(long, value_name = "N")]
+        serial: Option<u64>,
+        /// Always download the full `base.tar.zst` instead of skipping an unchanged
+        /// compiler-image tail.
+        #[arg(long)]
+        full: bool,
     },
     /// Download the category parts of the release this medium was built from, verify them
     /// against the signed manifest and unpack them into Recipe's package cache (root).
@@ -107,11 +124,24 @@ enum Cmd {
     /// libraries the system no longer has, into /var/lib/recupdate/after-update.json (root;
     /// run by the after-update service, never fails the boot).
     AfterUpdate,
+    /// Show the after-update library report, fallback-kernel state, and support status.
+    Report {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Inspect or clean cached release folders in /var/cache/recupdate.
+    Cache {
+        #[command(subcommand)]
+        action: CacheAction,
+    },
     /// Install the release on this mutable installation and make its kernel the default boot
     /// entry (root; A/B installations use `recab update`).
     Apply {
         #[arg(long)]
         json: bool,
+        /// Run all preflights and print the update plan without changing anything.
+        #[arg(long)]
+        dry_run: bool,
         /// Apply the release even when it is the installed one (by default a
         /// release at or below the installed serial is refused, except the
         /// installed one while it is only partly installed).
@@ -124,6 +154,39 @@ enum Cmd {
     },
 }
 
+#[derive(Subcommand)]
+enum CacheAction {
+    /// Show cached release folders, sizes, and status.
+    Status {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Remove unused cached release folders (root).
+    Clean {
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+fn validate_stop_flag(cli: &Cli) -> anyhow::Result<()> {
+    if !cli.stop_on_stdin_close {
+        return Ok(());
+    }
+    let allowed = match &cli.cmd {
+        Cmd::Fetch { json, .. } => *json,
+        Cmd::Apply { json, dry_run, .. } => *json && !*dry_run,
+        Cmd::FetchParts { json, list, .. } => *json && !*list,
+        _ => false,
+    };
+    if !allowed {
+        return Err(error::refuse(
+            "--stop-on-stdin-close is only valid on `fetch`, `apply` or `fetch-parts` with --json",
+        ));
+    }
+    stop::arm();
+    Ok(())
+}
+
 fn main() {
     let cli = Cli::parse();
     trust::start(
@@ -131,6 +194,10 @@ fn main() {
         cli.skip_revocation_check,
         cli.trust_revoked_key.clone(),
     );
+    if let Err(err) = validate_stop_flag(&cli) {
+        eprintln!("recupdate: {err:#}");
+        std::process::exit(error::stable_exit_code(&err) as i32);
+    }
     let reinstall = |flag: bool| {
         flag || std::env::var("RECUPDATE_REINSTALL").is_ok_and(|v| !v.is_empty() && v != "0")
     };
@@ -139,7 +206,9 @@ fn main() {
         Cmd::Fetch {
             json,
             reinstall: flag,
-        } => fetch::run(json, reinstall(flag)),
+            serial,
+            full,
+        } => fetch::run(json, reinstall(flag), serial, full),
         Cmd::FetchParts {
             json,
             categories,
@@ -151,20 +220,32 @@ fn main() {
             from,
             list,
         }),
-        Cmd::AppUpdates { rest: _ } => Err(anyhow::anyhow!(
-            "updates of single programs are Recipe's: run `recipe refresh` as root, then `recipe --system updates`"
+        Cmd::AppUpdates { rest: _ } => Err(error::refuse(
+            "updates of single programs are Recipe's: run `recipe refresh` as root, then `recipe --system updates`",
         )),
         Cmd::Notice { retry } => check::notice(retry),
         Cmd::NotifyUser => notify::run(),
         Cmd::AfterUpdate => after_update::run(),
+        Cmd::Report { json } => after_update::report(json),
+        Cmd::Cache { action } => match action {
+            CacheAction::Status { json } => cache::status(json),
+            CacheAction::Clean { json } => cache::clean(json),
+        },
         Cmd::Apply {
             json,
+            dry_run,
             reinstall: flag,
             allow_initramfs_without_unlock,
-        } => apply::run(json, reinstall(flag), allow_initramfs_without_unlock),
+        } => apply::run(
+            json,
+            dry_run,
+            reinstall(flag),
+            allow_initramfs_without_unlock,
+        ),
     };
-    if let Err(error) = result {
-        eprintln!("recupdate: {error:#}");
-        std::process::exit(1);
+    if let Err(err) = result {
+        let err = stop::or_stopped(err);
+        eprintln!("recupdate: {err:#}");
+        std::process::exit(error::stable_exit_code(&err) as i32);
     }
 }

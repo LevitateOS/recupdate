@@ -1,0 +1,43 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "recupdate cache status|clean --json",
+  "oneOf": [
+    {
+      "type": "object",
+      "required": ["schema", "cache_dir", "total_bytes", "free_bytes", "recab_busy", "entries"],
+      "properties": {
+        "schema": { "const": 1 },
+        "cache_dir": { "type": "string" },
+        "total_bytes": { "type": "integer", "minimum": 0 },
+        "free_bytes": { "type": "integer", "minimum": 0 },
+        "recab_busy": { "type": "boolean" },
+        "entries": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["serial", "path", "bytes", "files", "status", "removable"],
+            "properties": {
+              "serial": { "type": "integer", "minimum": 0 },
+              "path": { "type": "string" },
+              "bytes": { "type": "integer", "minimum": 0 },
+              "files": { "type": "array", "items": { "type": "string" } },
+              "status": { "type": "string", "enum": ["interrupted_apply", "partly_installed", "installed", "cached"] },
+              "removable": { "type": "boolean" }
+            }
+          }
+        }
+      }
+    },
+    {
+      "type": "object",
+      "required": ["schema", "cache_dir", "removed_serials", "kept_serials", "freed_bytes"],
+      "properties": {
+        "schema": { "const": 1 },
+        "cache_dir": { "type": "string" },
+        "removed_serials": { "type": "array", "items": { "type": "integer", "minimum": 0 } },
+        "kept_serials": { "type": "array", "items": { "type": "integer", "minimum": 0 } },
+        "freed_bytes": { "type": "integer", "minimum": 0 }
+      }
+    }
+  ]
+}
